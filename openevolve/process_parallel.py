@@ -378,13 +378,17 @@ def _run_iteration(
         if diff_based:
             from openevolve.utils.code_utils import (
                 apply_diff_blocks,
+                diff_block_text,
                 extract_diffs,
                 format_diff_summary,
                 split_diffs_by_target,
             )
 
             if structured_output:
-                diff_blocks = [(edit.search, edit.replace) for edit in reply.edits]
+                diff_blocks = [
+                    (diff_block_text(edit.search), diff_block_text(edit.replace))
+                    for edit in reply.edits
+                ]
             else:
                 try:
                     diff_blocks = extract_diffs(llm_response, _worker_config.diff_pattern)

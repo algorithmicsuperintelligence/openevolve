@@ -212,6 +212,15 @@ def extract_diffs(
     return [(match.group(1).rstrip(), match.group(2).rstrip()) for match in matches]
 
 
+def diff_block_text(text: str) -> str:
+    """
+    A SEARCH or REPLACE text as diff blocks hold it: LF line ends, no trailing
+    whitespace, so it matches the program line-wise (apply_diff_blocks) whatever
+    newline the reply ended it with
+    """
+    return text.replace("\r\n", "\n").rstrip()
+
+
 def _extract_standard_diffs(diff_text: str) -> List[Tuple[str, str]]:
     """
     Extract SEARCH/REPLACE blocks delimited by whole marker lines
@@ -234,7 +243,7 @@ def _extract_standard_diffs(diff_text: str) -> List[Tuple[str, str]]:
             raise ValueError("Unmatched SEARCH/REPLACE delimiter outside a diff block")
         if expected > 0:
             section = diff_text[section_start : marker.start()]
-            texts.append(section.replace("\r\n", "\n").rstrip())
+            texts.append(diff_block_text(section))
         # A section's text starts on the line after its marker
         section_start = marker.end() + 1
         expected = (expected + 1) % 3

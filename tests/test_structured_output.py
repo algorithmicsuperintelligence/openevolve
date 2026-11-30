@@ -191,6 +191,13 @@ class TestStructuredOutputWorker(_WorkerTestBase):
         self.assertEqual(llm.generate_with_context.call_args.kwargs["model_index"], 0)
         llm.generate_structured_with_context.assert_not_called()
 
+    def test_edits_ending_in_a_newline_are_applied(self):
+        # A model ends its edits with a newline or CRLF as often as not; the edits are
+        # normalized as the text path's blocks are, so they still match line-wise
+        result = self._run(self._reply(("x = 1\n", "x = 2\r\n"), ("y = 1\n", "y = 3\n")))
+        self.assertIsNone(result.error)
+        self.assertEqual(self.evaluated_code(), "x = 2\ny = 3")
+
     def test_no_edits_is_rejected(self):
         self.assert_rejected(self._run(self._reply()), "No valid diffs found in response")
 
