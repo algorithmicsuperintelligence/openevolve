@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from openevolve import process_parallel
-from openevolve.config import Config
+from openevolve.config import Config, LLMModelConfig
 from openevolve.controller import OpenEvolve
 from openevolve.database import Program, ProgramDatabase
 from openevolve.prompt.sampler import PromptSampler
@@ -74,6 +74,8 @@ class TestIslandSystemMessages(unittest.TestCase):
         submitted = [call.args[1:] for call in executor.submit.call_args_list]
         llm = MagicMock()
         llm.generate_with_context = AsyncMock(return_value="no diff")
+        llm.sample_index.return_value = 0
+        llm.models_cfg = [LLMModelConfig(name="test-model")]
 
         with (
             patch.object(process_parallel, "_lazy_init_worker_components"),

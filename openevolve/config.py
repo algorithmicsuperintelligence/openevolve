@@ -99,6 +99,10 @@ class LLMModelConfig:
     manual_mode: Optional[bool] = None
     _manual_queue_dir: Optional[str] = None
 
+    # Ask for diff replies as a JSON object (OpenAI SDK structured outputs) instead of
+    # SEARCH/REPLACE text
+    structured_output: Optional[bool] = None
+
     def __post_init__(self):
         """Post-initialization to resolve ${VAR} env var references in api_key"""
         if self.api_type is not None and self.api_type not in {"chat_completions", "responses"}:
@@ -142,6 +146,9 @@ class LLMConfig(LLMModelConfig):
 
     # Manual mode switch
     manual_mode: bool = False
+
+    # Structured diff replies (see LLMModelConfig.structured_output); a model may override it
+    structured_output: bool = False
 
     def __post_init__(self):
         """Post-initialization to set up model configurations"""
@@ -208,6 +215,7 @@ class LLMConfig(LLMModelConfig):
             "random_seed": self.random_seed,
             "reasoning_effort": self.reasoning_effort,
             "manual_mode": self.manual_mode,
+            "structured_output": self.structured_output,
         }
         self.update_model_params(shared_config)
 
@@ -268,6 +276,7 @@ class LLMConfig(LLMModelConfig):
             "retry_delay": self.retry_delay,
             "random_seed": self.random_seed,
             "reasoning_effort": self.reasoning_effort,
+            "structured_output": self.structured_output,
         }
         self.update_model_params(shared_config)
 
@@ -603,8 +612,8 @@ class Config:
             self.llm.system_message = self.prompt.system_message
 
     def validate_evolution_mode(self) -> None:
-        """Check that diff_based_evolution, full_rewrite_probability and
-        prompt.programs_as_changes_description agree"""
+        """Check that diff_based_evolution, full_rewrite_probability,
+        prompt.programs_as_changes_description and llm.structured_output agree"""
         p = self.full_rewrite_probability
         if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:
             raise ValueError(f"full_rewrite_probability must be between 0 and 1, got {p!r}")
@@ -619,6 +628,24 @@ class Config:
                 "and full_rewrite_probability=0 (full rewrites cannot reliably update code and "
                 "changes_description together)"
             )
+        structured_models = [model for model in self.llm.models if model.structured_output]
+        if structured_models and (not self.diff_based_evolution or p > 0):
+            raise ValueError(
+                "llm.structured_output=true requires diff_based_evolution=true and "
+                "full_rewrite_probability=0 (a structured reply carries diff edits, not a "
+                "rewritten program)"
+            )
+        for model in structured_models:
+            if model.provider not in (None, "openai"):
+                raise ValueError(
+                    f"llm.structured_output=true needs the OpenAI provider, but model "
+                    f"{model.name!r} uses provider {model.provider!r}"
+                )
+            if model.manual_mode:
+                raise ValueError(
+                    f"llm.structured_output=true does not work with manual_mode (model "
+                    f"{model.name!r})"
+                )
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

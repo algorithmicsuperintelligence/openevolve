@@ -7,10 +7,10 @@ import hashlib
 import logging
 import math
 import random
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 from openevolve.llm.base import LLMInterface
-from openevolve.llm.openai import OpenAILLM
+from openevolve.llm.openai import OpenAILLM, ReplyT
 from openevolve.config import LLMModelConfig
 
 logger = logging.getLogger(__name__)
@@ -132,20 +132,43 @@ class LLMEnsemble:
 
     async def generate(self, prompt: str, **kwargs) -> str:
         """Generate text using a randomly selected model based on weights"""
-        index = self._sample_index()
+        index = self.sample_index()
         model = self.models[index]
         res = await model.generate(prompt, **self._request_kwargs(index, kwargs))
         self._record_usage(model)
         return res
 
     async def generate_with_context(
-        self, system_message: str, messages: List[Dict[str, str]], **kwargs
+        self,
+        system_message: str,
+        messages: List[Dict[str, str]],
+        model_index: Optional[int] = None,
+        **kwargs,
     ) -> str:
-        """Generate text using a system message and conversational context"""
-        index = self._sample_index()
+        """Generate text using a system message and conversational context, with the model
+        at `model_index` (from sample_index()) or, when None, one sampled now"""
+        index = self.sample_index() if model_index is None else model_index
         model = self.models[index]
         res = await model.generate_with_context(
             system_message, messages, **self._request_kwargs(index, kwargs)
+        )
+        self._record_usage(model)
+        return res
+
+    async def generate_structured_with_context(
+        self,
+        system_message: str,
+        messages: List[Dict[str, str]],
+        output_type: Type[ReplyT],
+        model_index: Optional[int] = None,
+        **kwargs,
+    ) -> ReplyT:
+        """generate_with_context, returning the reply parsed into `output_type` by the
+        model's structured output (llm.structured_output)"""
+        index = self.sample_index() if model_index is None else model_index
+        model = self.models[index]
+        res = await model.generate_structured_with_context(
+            system_message, messages, output_type, **self._request_kwargs(index, kwargs)
         )
         self._record_usage(model)
         return res
@@ -181,7 +204,7 @@ class LLMEnsemble:
         digest = hashlib.sha256(f"{seed}:{self._iteration}:request".encode()).digest()
         return {**kwargs, "seed": int.from_bytes(digest[:4], "big") & 0x7FFFFFFF}
 
-    def _sample_index(self) -> int:
+    def sample_index(self) -> int:
         """Index of a model sampled from the ensemble based on weights"""
         index = self.random_state.choices(range(len(self.models)), weights=self.weights, k=1)[0]
         self.last_model = self.models_cfg[index].name
@@ -190,7 +213,7 @@ class LLMEnsemble:
 
     def _sample_model(self) -> LLMInterface:
         """Sample a model from the ensemble based on weights"""
-        return self.models[self._sample_index()]
+        return self.models[self.sample_index()]
 
     async def generate_multiple(self, prompt: str, n: int, **kwargs) -> List[str]:
         """Generate multiple texts in parallel"""

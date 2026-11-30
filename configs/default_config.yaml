@@ -55,6 +55,11 @@ llm:
   retries: 3                          # Number of retries for failed requests
   retry_delay: 5                      # Delay between retries in seconds
 
+  # Ask for diff replies as a JSON object (OpenAI SDK structured outputs) instead of
+  # SEARCH/REPLACE text; needs diff_based_evolution, full_rewrite_probability 0 and the
+  # OpenAI provider. A model in `models` may set its own value.
+  structured_output: false
+
 # Prompt configuration
 prompt:
   template_dir: null                  # Custom directory for prompt templates

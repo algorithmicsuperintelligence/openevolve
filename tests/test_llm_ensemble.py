@@ -69,7 +69,7 @@ class TestEnsembleInit(unittest.TestCase):
         ensemble = LLMEnsemble(models)
         self.assertIsNone(ensemble.last_model)
         for _ in range(20):
-            index = ensemble._sample_index()
+            index = ensemble.sample_index()
             self.assertEqual(ensemble.last_model, models[index].name)
 
 

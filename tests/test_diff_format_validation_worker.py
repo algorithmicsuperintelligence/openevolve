@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 os.environ.setdefault("OPENAI_API_KEY", "test")
 
 from openevolve import process_parallel as process_parallel_module
-from openevolve.config import Config
+from openevolve.config import Config, LLMModelConfig
 from openevolve.database import Program
 
 PARENT_CODE = "x = 1\ny = 1"
@@ -59,6 +59,8 @@ class _WorkerTestBase(unittest.TestCase):
         llm.generate_with_context = AsyncMock(return_value=llm_response, side_effect=llm_error)
         llm.last_usage = usage
         llm.last_model = MODEL
+        llm.sample_index.return_value = 0
+        llm.models_cfg = [LLMModelConfig(name=MODEL)]
         # Worker globals are only created in worker processes, hence create=True.
         with patch.multiple(
             process_parallel_module,

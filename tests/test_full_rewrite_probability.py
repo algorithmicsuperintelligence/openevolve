@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 os.environ.setdefault("OPENAI_API_KEY", "test")
 
 from openevolve import process_parallel as process_parallel_module
-from openevolve.config import Config
+from openevolve.config import Config, LLMModelConfig
 from openevolve.database import Program
 from openevolve.process_parallel import (
     EVOLUTION_MODE_DIFF,
@@ -159,6 +159,8 @@ class TestWorkerUsesChosenMode(unittest.TestCase):
         llm = MagicMock()
         llm.generate_with_context = AsyncMock(return_value=llm_response)
         llm.last_usage = None
+        llm.sample_index.return_value = 0
+        llm.models_cfg = [LLMModelConfig(name="test-model")]
         with patch.multiple(
             process_parallel_module,
             create=True,

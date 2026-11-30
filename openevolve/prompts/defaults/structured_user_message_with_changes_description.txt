@@ -1,0 +1,8 @@
+{user_message}
+
+
+# Changes Description
+Your reply's `changes_description` field MUST hold this whole description, revised to include your changes. Otherwise all your changes will be discarded!
+```text
+{changes_description}
+```

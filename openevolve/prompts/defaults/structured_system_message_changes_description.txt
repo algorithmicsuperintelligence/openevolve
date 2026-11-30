@@ -1,0 +1,2 @@
+Important: Describe your changes and any new methods in the "changes_description" field of your reply: the whole previous Changes Description, revised to include them. If you leave it unchanged or empty, all proposed changes will be discarded because our evolution algorithm depends on it.
+It is recommended to write the description in plain language as a short numbered list (avoid long paragraphs and complex symbols), since a different LLM model (or you later) will need to update this text in future calls.

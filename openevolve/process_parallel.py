@@ -290,6 +290,10 @@ def _run_iteration(
         # Best programs only (for previous attempts section, focused on top performers)
         best_programs_only = island_programs[: _worker_config.prompt.num_top_programs]
 
+        # The sampled model decides whether the prompt asks for a structured reply
+        model_index = _worker_llm_ensemble.sample_index()
+        structured_output = _worker_llm_ensemble.models_cfg[model_index].structured_output
+
         # Build prompt
         if _worker_config.prompt.programs_as_changes_description:
             parent_changes_desc = (
@@ -314,6 +318,7 @@ def _run_iteration(
             feature_dimensions=db_snapshot.get("feature_dimensions", []),
             current_changes_description=parent_changes_desc,
             island_id=db_snapshot.get("sampling_island"),
+            structured_output=structured_output,
         )
 
         iteration_start = time.time()
@@ -336,12 +341,30 @@ def _run_iteration(
 
         # Generate code modification (sync wrapper for async)
         try:
-            llm_response = _run_worker_async(
-                _worker_llm_ensemble.generate_with_context(
-                    system_message=prompt["system"],
-                    messages=[{"role": "user", "content": prompt["user"]}],
+            if structured_output:
+                from openevolve.llm.structured import EditReply, EditReplyWithChangesDescription
+
+                reply = _run_worker_async(
+                    _worker_llm_ensemble.generate_structured_with_context(
+                        system_message=prompt["system"],
+                        messages=[{"role": "user", "content": prompt["user"]}],
+                        output_type=(
+                            EditReplyWithChangesDescription
+                            if _worker_config.prompt.programs_as_changes_description
+                            else EditReply
+                        ),
+                        model_index=model_index,
+                    )
                 )
-            )
+                llm_response = reply.model_dump_json()
+            else:
+                llm_response = _run_worker_async(
+                    _worker_llm_ensemble.generate_with_context(
+                        system_message=prompt["system"],
+                        messages=[{"role": "user", "content": prompt["user"]}],
+                        model_index=model_index,
+                    )
+                )
             token_usage = getattr(_worker_llm_ensemble, "last_usage", None)
         except Exception as e:
             logger.error(f"LLM generation failed: {e}")
@@ -360,32 +383,37 @@ def _run_iteration(
                 split_diffs_by_target,
             )
 
-            try:
-                diff_blocks = extract_diffs(llm_response, _worker_config.diff_pattern)
-            except ValueError as exc:
-                return _reject(error=str(exc))
+            if structured_output:
+                diff_blocks = [(edit.search, edit.replace) for edit in reply.edits]
+            else:
+                try:
+                    diff_blocks = extract_diffs(llm_response, _worker_config.diff_pattern)
+                except ValueError as exc:
+                    return _reject(error=str(exc))
             if not diff_blocks:
                 return _reject(error="No valid diffs found in response")
 
             if _worker_config.prompt.programs_as_changes_description:
-                try:
-                    code_blocks, desc_blocks, _unmatched = split_diffs_by_target(
-                        diff_blocks,
-                        code_text=parent.code,
-                        changes_description_text=parent_changes_desc,
-                    )
-                except Exception as e:
-                    return _reject(error=str(e))
+                if structured_output:
+                    code_blocks = diff_blocks
+                    child_changes_desc = reply.changes_description
+                else:
+                    try:
+                        code_blocks, desc_blocks, _unmatched = split_diffs_by_target(
+                            diff_blocks,
+                            code_text=parent.code,
+                            changes_description_text=parent_changes_desc,
+                        )
+                    except Exception as e:
+                        return _reject(error=str(e))
+                    # Unchanged when no block applied, which the check below rejects
+                    child_changes_desc, _ = apply_diff_blocks(parent_changes_desc, desc_blocks)
 
                 child_code, _ = apply_diff_blocks(parent.code, code_blocks)
-                child_changes_desc, desc_applied = apply_diff_blocks(
-                    parent_changes_desc, desc_blocks
-                )
 
                 # Must update the previous changes description
                 if (
-                    desc_applied == 0
-                    or not child_changes_desc.strip()
+                    not child_changes_desc.strip()
                     or child_changes_desc.strip() == parent_changes_desc.strip()
                 ):
                     return _reject(

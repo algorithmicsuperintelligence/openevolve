@@ -65,6 +65,7 @@ class PromptSampler:
         feature_dimensions: Optional[List[str]] = None,
         current_changes_description: Optional[str] = None,
         island_id: Optional[int] = None,
+        structured_output: bool = False,
         **kwargs: Any,
     ) -> Dict[str, str]:
         """
@@ -83,6 +84,8 @@ class PromptSampler:
             template_key: Optional override for template key
             program_artifacts: Optional artifacts from program evaluation
             island_id: Island receiving the child program
+            structured_output: Whether the reply is a structured object (llm.structured_output)
+                rather than SEARCH/REPLACE text; selects the structured_* default templates
             **kwargs: Additional keys to replace in the user prompt
 
         Returns:
@@ -98,6 +101,9 @@ class PromptSampler:
         else:
             # Default behavior: diff-based vs full rewrite
             user_template_key = "diff_user" if diff_based_evolution else "full_rewrite_user"
+            if structured_output:
+                # Config allows structured output only with diff-based evolution
+                user_template_key = "structured_diff_user"
 
         # Get the template
         user_template = self.template_manager.get_template(user_template_key)
@@ -122,7 +128,11 @@ class PromptSampler:
                 )
             else:
                 system_message_changes_description = self.template_manager.get_template(
-                    "system_message_changes_description"
+                    (
+                        "structured_system_message_changes_description"
+                        if structured_output
+                        else "system_message_changes_description"
+                    )
                 )
 
             system_message = self.template_manager.get_template(
@@ -175,7 +185,11 @@ class PromptSampler:
 
         if self.config.programs_as_changes_description:
             user_message = self.template_manager.get_template(
-                "user_message_with_changes_description"
+                (
+                    "structured_user_message_with_changes_description"
+                    if structured_output
+                    else "user_message_with_changes_description"
+                )
             ).format(
                 user_message=user_message,
                 changes_description=current_changes_description.rstrip(),

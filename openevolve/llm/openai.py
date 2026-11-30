@@ -12,14 +12,17 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Type, TypeVar, Union
 from urllib.parse import urlparse
 
 import openai
+from pydantic import BaseModel
 
 from openevolve.llm.base import LLMInterface
 
 logger = logging.getLogger(__name__)
+
+ReplyT = TypeVar("ReplyT", bound=BaseModel)
 
 
 def _iso_now() -> str:
@@ -121,6 +124,33 @@ class OpenAILLM(LLMInterface):
         self, system_message: str, messages: List[Dict[str, str]], **kwargs
     ) -> str:
         """Generate text using a system message and conversational context"""
+        return await self._generate(system_message, messages, None, kwargs)
+
+    async def generate_structured_with_context(
+        self,
+        system_message: str,
+        messages: List[Dict[str, str]],
+        output_type: Type[ReplyT],
+        **kwargs,
+    ) -> ReplyT:
+        """Send the request generate_with_context sends, asking for `output_type` as the
+        SDK's structured output, and return the parsed reply.
+
+        Raises:
+            ValueError: The model refused, or its reply was not parsed into `output_type`
+        """
+        if self.manual_mode:
+            raise ValueError("Structured output is not supported in manual mode")
+        return await self._generate(system_message, messages, output_type, kwargs)
+
+    async def _generate(
+        self,
+        system_message: str,
+        messages: List[Dict[str, str]],
+        output_type: Optional[Type[BaseModel]],
+        kwargs: Dict[str, Any],
+    ) -> Any:
+        """One request with retries; text, or a parsed `output_type` when one is given"""
         # Prepare messages with system message
         formatted_messages = [{"role": "system", "content": system_message}]
         formatted_messages.extend(messages)
@@ -208,7 +238,9 @@ class OpenAILLM(LLMInterface):
 
         for attempt in range(retries + 1):
             try:
-                response = await asyncio.wait_for(self._call_api(params), timeout=timeout)
+                response = await asyncio.wait_for(
+                    self._call_api(params, output_type), timeout=timeout
+                )
                 return response
             except asyncio.TimeoutError:
                 if attempt < retries:
@@ -227,17 +259,24 @@ class OpenAILLM(LLMInterface):
                     logger.error(f"All {retries + 1} attempts failed with error: {str(e)}")
                     raise
 
-    async def _call_api(self, params: Dict[str, Any]) -> str:
-        """Make the actual API call"""
+    async def _call_api(
+        self, params: Dict[str, Any], output_type: Optional[Type[BaseModel]] = None
+    ) -> Any:
+        """Make the actual API call; parse the reply into `output_type` when one is given"""
         if self.client is None:
             raise RuntimeError("OpenAI client is not initialized (manual_mode enabled?)")
         if self.api_type == "responses":
-            return await self._call_responses_api(params)
+            return await self._call_responses_api(params, output_type)
 
         # Await the async client directly instead of running a blocking
         # sync client in the default thread-pool executor, which can
         # deadlock when the executor is saturated (see issue #278)
-        response = await self.client.chat.completions.create(**params, stream=False)
+        if output_type is None:
+            response = await self.client.chat.completions.create(**params, stream=False)
+        else:
+            response = await self.client.chat.completions.parse(
+                **params, response_format=output_type
+            )
         if isinstance(response, str):
             # Some endpoints stream Server-Sent Events even when asked not to
             raise ValueError(
@@ -280,6 +319,14 @@ class OpenAILLM(LLMInterface):
             self.last_usage = None
             logger.info(f"LLM Token Usage ({self.model}): usage info not returned by API")
 
+        if output_type is not None:
+            message = response.choices[0].message
+            if message.refusal:
+                raise ValueError(f"{self.model} refused the request: {message.refusal}")
+            if message.parsed is None:
+                raise ValueError(f"{self.model} returned no {output_type.__name__} object")
+            return message.parsed
+
         content = response.choices[0].message.content
         # Mistral's API reasoning models return content as a list of typed
         # chunks (thinking + text); keep only the text chunks
@@ -321,7 +368,9 @@ class OpenAILLM(LLMInterface):
             self._responses_seed_skip_logged = True
         return response_params
 
-    async def _call_responses_api(self, params: Dict[str, Any]) -> str:
+    async def _call_responses_api(
+        self, params: Dict[str, Any], output_type: Optional[Type[BaseModel]] = None
+    ) -> Any:
         responses_client = getattr(self.client, "responses", None)
         if responses_client is None:
             raise RuntimeError(
@@ -329,7 +378,12 @@ class OpenAILLM(LLMInterface):
                 "upgrade the 'openai' package."
             )
         response_params = self._build_responses_params(params)
-        response = await responses_client.create(**response_params, stream=False)
+        if output_type is None:
+            response = await responses_client.create(**response_params, stream=False)
+        else:
+            response = await responses_client.parse(
+                **response_params, text_format=output_type, stream=False
+            )
         if isinstance(response, str):
             raise ValueError(
                 "LLM endpoint returned a raw string instead of a Responses API object "
@@ -374,6 +428,17 @@ class OpenAILLM(LLMInterface):
         else:
             self.last_usage = None
             logger.info(f"LLM Token Usage ({self.model}): usage info not returned by API")
+
+        if output_type is not None:
+            for output in response.output:
+                if output.type != "message":
+                    continue
+                for item in output.content:
+                    if item.type == "refusal":
+                        raise ValueError(f"{self.model} refused the request: {item.refusal}")
+            if response.output_parsed is None:
+                raise ValueError(f"{self.model} returned no {output_type.__name__} object")
+            return response.output_parsed
 
         if not content:
             raise ValueError("Responses API returned no text content")
