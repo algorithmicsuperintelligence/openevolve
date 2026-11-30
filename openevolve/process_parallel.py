@@ -406,8 +406,13 @@ def _run_iteration(
                         )
                     except Exception as e:
                         return _reject(error=str(e))
-                    # Unchanged when no block applied, which the check below rejects
-                    child_changes_desc, _ = apply_diff_blocks(parent_changes_desc, desc_blocks)
+                    child_changes_desc, desc_applied = apply_diff_blocks(
+                        parent_changes_desc, desc_blocks
+                    )
+                    if desc_applied == 0:
+                        return _reject(
+                            error="changes_description was not updated or empty, program is discarded"
+                        )
 
                 child_code, _ = apply_diff_blocks(parent.code, code_blocks)
 
