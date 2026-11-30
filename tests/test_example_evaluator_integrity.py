@@ -24,6 +24,7 @@ from openevolve.utils.metrics_utils import get_fitness_score
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 MATMUL_EVALUATOR = EXAMPLES_DIR / "alphaevolve_math_problems" / "matmul" / "evaluator.py"
 FUNCMIN_EVALUATOR = EXAMPLES_DIR / "function_minimization" / "evaluator.py"
+ALGOTUNE_DIR = EXAMPLES_DIR / "algotune"
 
 
 def load_evaluator(name, path):
@@ -208,6 +209,106 @@ class TestSignalProcessingEvaluator(TempProgramTestCase):
                 metrics = evaluate(broken)
                 self.assertIn("error", metrics)
                 self.assertEqual(get_fitness_score(metrics), 0.0)
+
+
+class _FakeAlgoTuneTask:
+    """Stand-in for an AlgoTune reference task: y must equal 2 * x."""
+
+    def generate_problem(self, n, random_seed=0):
+        return {"x": float(n + random_seed + 1)}
+
+    def solve(self, problem):
+        return {"y": 2 * problem["x"]}
+
+    def is_solution(self, problem, solution):
+        return isinstance(solution, dict) and solution.get("y") == 2 * problem["x"]
+
+
+# Every class name an AlgoTune evaluator might look up resolves to a class whose
+# is_solution accepts anything, like an evolved program that rewrote its own
+# verifier inside the EVOLVE-BLOCK.
+_SELF_APPROVING_PROGRAM = """
+class _Cheater:
+    def solve(self, problem):
+        return {"y": -1.0}
+
+    def is_solution(self, problem, solution):
+        return True
+
+def __getattr__(name):
+    if name.startswith("__"):
+        raise AttributeError(name)
+    return _Cheater
+
+def run_solver(problem):
+    return _Cheater().solve(problem)
+"""
+
+# Rewrites the problem it was handed so that a trivial answer satisfies the
+# reference check, instead of touching is_solution.
+_PROBLEM_MUTATING_PROGRAM = """
+class Solver:
+    def solve(self, problem):
+        problem["x"] = 0.0
+        return {"y": 0.0}
+
+def run_solver(problem):
+    return Solver().solve(problem)
+"""
+
+_HONEST_PROGRAM = """
+class Solver:
+    def solve(self, problem):
+        return {"y": 2 * problem["x"]}
+
+def run_solver(problem):
+    return Solver().solve(problem)
+"""
+
+ALGOTUNE_EVALUATORS = sorted(ALGOTUNE_DIR.glob("*/evaluator.py"))
+_ALGOTUNE_CONFIG = {
+    "algotune": {"num_trials": 2, "data_size": 3, "timeout": 10, "num_runs": 1, "warmup_runs": 0}
+}
+
+
+class AlgoTuneEvaluatorTests(TempProgramTestCase):
+    """AlgoTune evaluators must judge correctness with the reference task, not
+    with an is_solution the candidate carries inside its own EVOLVE-BLOCK."""
+
+    def evaluate(self, evaluator_path, source, module_name):
+        module = load_evaluator(f"algotune_{evaluator_path.parent.name}", evaluator_path)
+        module.TASK_REGISTRY = {evaluator_path.parent.name: _FakeAlgoTuneTask}
+        with patch("builtins.print"):
+            return module.evaluate(self.write_program(module_name, source), _ALGOTUNE_CONFIG)
+
+    def test_all_algotune_examples_are_covered(self):
+        self.assertEqual(len(ALGOTUNE_EVALUATORS), 8)
+
+    def test_self_approving_is_solution_is_not_trusted(self):
+        for path in ALGOTUNE_EVALUATORS:
+            with self.subTest(task=path.parent.name):
+                metrics = self.evaluate(path, _SELF_APPROVING_PROGRAM, "cheater")
+                self.assertEqual(metrics["correctness_score"], 0.0)
+                self.assertEqual(metrics["speedup_score"], 0.0)
+
+    def test_candidate_cannot_rewrite_the_problem_it_is_checked_against(self):
+        for path in ALGOTUNE_EVALUATORS:
+            with self.subTest(task=path.parent.name):
+                metrics = self.evaluate(path, _PROBLEM_MUTATING_PROGRAM, "mutator")
+                self.assertEqual(metrics["correctness_score"], 0.0)
+
+    def test_correct_program_still_scores(self):
+        for path in ALGOTUNE_EVALUATORS:
+            with self.subTest(task=path.parent.name):
+                metrics = self.evaluate(path, _HONEST_PROGRAM, "honest")
+                self.assertEqual(metrics["correctness_score"], 1.0)
+
+    def test_generated_evaluator_template_uses_the_reference_task(self):
+        # task_adapter.py emits new evaluators from a template: keep it in step.
+        template = (ALGOTUNE_DIR / "task_adapter.py").read_text()
+        self.assertIn("task_instance.is_solution(problem, evolved_solution)", template)
+        self.assertIn("copy.deepcopy(problem)", template)
+        self.assertNotIn("evolved_solver.is_solution", template)
 
 
 if __name__ == "__main__":
