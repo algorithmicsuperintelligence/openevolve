@@ -756,10 +756,24 @@ class PromptSampler:
         # Named "redaction_patterns" rather than "secret_*" so SAST tools do not
         # misread this redaction table as a hardcoded secret.
         redaction_patterns = [
-            (r"[A-Za-z0-9]{32,}", "<REDACTED_TOKEN>"),  # Long alphanumeric tokens
-            (r"sk-[A-Za-z0-9]{48}", "<REDACTED_API_KEY>"),  # OpenAI-style API keys
+            (r"\bsk-[A-Za-z0-9_-]{20,}\b", "<REDACTED_API_KEY>"),  # OpenAI-style API keys
+            # Require both letters and digits so long compiler identifiers are preserved.
+            # Hexadecimal digests such as Git commit SHAs are ordinary diagnostic data.
+            (
+                r"(?![0-9A-Fa-f]{32,}(?![A-Za-z0-9]))"
+                r"(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])"
+                r"[A-Za-z0-9]{32,}",
+                "<REDACTED_TOKEN>",
+            ),
             (r"password[=:]\s*[^\s]+", "password=<REDACTED>"),  # Password assignments
-            (r"token[=:]\s*[^\s]+", "token=<REDACTED>"),  # Token assignments
+            # Leave parser diagnostics and short quoted tokens such as
+            # "unexpected token: '}'" untouched.
+            (
+                r"(?<![A-Za-z0-9_])(?<!unexpected )(?<!expected )"
+                r"([A-Za-z0-9_-]*token)\s*[=:]\s*"
+                r"(?!['\"](?:[^\sA-Za-z0-9]+|[^\s]{1,2})['\"])\S+",
+                r"\1=<REDACTED>",
+            ),
         ]
 
         for pattern, replacement in redaction_patterns:
