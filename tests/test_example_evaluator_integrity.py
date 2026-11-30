@@ -15,6 +15,11 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from openevolve.utils.metrics_utils import get_fitness_score
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 MATMUL_EVALUATOR = EXAMPLES_DIR / "alphaevolve_math_problems" / "matmul" / "evaluator.py"
@@ -161,6 +166,48 @@ class TestFunctionMinimizationEvaluatorIntegrity(TempProgramTestCase):
         )
         metrics = self._metrics(self.evaluator.evaluate_stage1(cheat))
         self.assertLess(metrics["value_score"], 1.0)
+
+
+class TestSignalProcessingEvaluator(TempProgramTestCase):
+    @classmethod
+    def setUpClass(cls):
+        example = EXAMPLES_DIR / "signal_processing"
+        cls.evaluator = load_evaluator("signal_evaluator", example / "evaluator.py")
+        cls.initial_program = str(example / "initial_program.py")
+
+    def test_filters_the_supplied_signals(self):
+        # The weighted moving average tracks both ramps with a constant lag.
+        # Filtering the same waveform twice instead gives opposite correlations.
+        ramp = np.arange(100, dtype=float)
+        signals = [(ramp, ramp.copy()), (-ramp, -ramp)]
+        with patch.object(self.evaluator, "generate_test_signals", return_value=signals):
+            metrics = self.evaluator.evaluate(self.initial_program)
+        self.assertEqual(metrics["success_rate"], 1.0)
+        self.assertAlmostEqual(metrics["correlation"], 1.0)
+
+    def test_selection_uses_the_declared_score(self):
+        smoke = self.evaluator.evaluate_stage1(self.initial_program)
+        full = self.evaluator.evaluate_stage2(self.initial_program)
+        self.assertGreater(full["overall_score"], 0.0)
+        self.assertEqual(get_fitness_score(full), full["overall_score"])
+        self.assertEqual(get_fitness_score(smoke), smoke["composite_score"])
+
+    def test_failed_filter_scores_zero_at_both_stages(self):
+        broken = self.write_program(
+            "empty_filter",
+            """
+            def process_signal(input_signal, window_size):
+                return []
+
+            def run_signal_processing(**kwargs):
+                return {"filtered_signal": []}
+            """,
+        )
+        for evaluate in (self.evaluator.evaluate_stage1, self.evaluator.evaluate_stage2):
+            with self.subTest(evaluate=evaluate.__name__):
+                metrics = evaluate(broken)
+                self.assertIn("error", metrics)
+                self.assertEqual(get_fitness_score(metrics), 0.0)
 
 
 if __name__ == "__main__":
