@@ -41,6 +41,8 @@ class EditReplyWithChangesDescription(EditReply):
     changes_description: str = Field(
         description=(
             "The whole updated Changes Description: the previous one revised to include this "
-            "change, not only the new part. Must not be empty."
+            "change, not only the new part. Must not be empty. Describe only what your edits "
+            "change; if they finish or correct a change an item already claims, rewrite that "
+            "item to say what the code now does."
         )
     )
