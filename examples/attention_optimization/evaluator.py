@@ -5,9 +5,7 @@ Since real execution is failing, this uses sophisticated IR analysis for perform
 """
 
 import subprocess
-import tempfile
 import time
-import os
 import shutil
 from pathlib import Path
 import json
@@ -17,8 +15,7 @@ import re
 class MLIRAttentionEvaluator:
     def __init__(self):
         self.verify_tools()
-        self.mlir_file = Path("mlir/self_attn_with_consts_linalg_dialect.mlir")
-        # self.mlir_file = Path("mlir/export_mlir.mlir")
+        self.mlir_file = Path(__file__).parent / "mlir" / "self_attn_with_consts_linalg_dialect.mlir"
         self.baseline_mlir = None
         self.baseline_metrics = None
 
@@ -167,37 +164,29 @@ class MLIRAttentionEvaluator:
         pipeline = f"builtin.module({','.join(passes)})"
         print(f"Using pipeline: {pipeline}")
         
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.mlir', delete=False) as input_file:
-            input_file.write(mlir_content)
-            input_file.flush()
-            
-            try:
-                start_time = time.time()
-                cmd = ['mlir-opt', input_file.name, f'--pass-pipeline={pipeline}']
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                compile_time = time.time() - start_time
-                
-                if result.returncode != 0:
-                    return None, f"Optimization failed: {result.stderr}", None
-                
-                print(f"Optimization succeeded (compile time: {compile_time:.3f}s)")
-                return result.stdout, None, compile_time
-                
-            except subprocess.TimeoutExpired:
-                return None, "Optimization timeout", None
-            except Exception as e:
-                return None, f"Optimization error: {str(e)}", None
-            finally:
-                os.unlink(input_file.name)
+        try:
+            start_time = time.time()
+            cmd = ['mlir-opt', f'--pass-pipeline={pipeline}']
+            result = subprocess.run(cmd, input=mlir_content, capture_output=True, text=True, timeout=30)
+            compile_time = time.time() - start_time
+            if result.returncode != 0:
+                return None, f"Optimization failed: {result.stderr}", None
+
+            print(f"Optimization succeeded (compile time: {compile_time:.3f}s)")
+            return result.stdout, None, compile_time
+        except subprocess.TimeoutExpired:
+            return None, "Optimization timeout", None
+        except Exception as e:
+            return None, f"Optimization error: {str(e)}", None
 
     def evaluate(self, optimize_attention_input):
         """Main evaluation function called by OpenEvolve"""
         try:
             # Handle different input types from OpenEvolve
             if isinstance(optimize_attention_input, str):
-                if optimize_attention_input.startswith('/tmp/') and optimize_attention_input.endswith('.py'):
+                if optimize_attention_input.endswith('.py'):
                     print(f"Loading code from: {optimize_attention_input}")
-                    with open(optimize_attention_input, 'r') as f:
+                    with open(optimize_attention_input, encoding='utf-8') as f:
                         code = f.read()
                     
                     namespace = {}
@@ -234,8 +223,8 @@ class MLIRAttentionEvaluator:
             if error:
                 print(f"Compilation failed: {error}")
                 return {
-                    "error": 100.0,
-                    "compilation_error": error
+                    "combined_score": 0.0,
+                    "error": error,
                 }
             
             # Analyze optimized IR
@@ -261,7 +250,8 @@ class MLIRAttentionEvaluator:
                 print(f"Target missed: {speedup:.3f}x < {target_speedup}x")
             
             result_data = {
-                "error": float(error),
+                "combined_score": float(speedup),
+                "target_error": float(error),
                 "speedup": float(speedup),
                 "runtime": float(runtime),
                 "compile_time": float(compile_time or 0),
@@ -270,7 +260,7 @@ class MLIRAttentionEvaluator:
                 "optimization_score": result.get('optimization_score', 1.0)
             }
             
-            print(f"📊 Result: error={error:.3f}, speedup={speedup:.3f}x, runtime={runtime:.3f}")
+            print(f"Result: target_error={error:.3f}, speedup={speedup:.3f}x, runtime={runtime:.3f}")
             return result_data
             
         except Exception as e:
@@ -279,8 +269,8 @@ class MLIRAttentionEvaluator:
             print(f"Exception type: {type(e).__name__}")
             print(f"Traceback: {traceback.format_exc()}")
             return {
-                "error": 1000.0,
-                "exception": error_msg
+                "combined_score": 0.0,
+                "error": error_msg,
             }
 
 # Create global evaluator instance
