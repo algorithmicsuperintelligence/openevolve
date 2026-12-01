@@ -169,6 +169,149 @@ class Program:
 _PROGRAM_FIELD_NAMES = tuple(f.name for f in fields(Program))
 
 
+def _cosine_similarity_vectors(vec1: List[float], vec2: List[float]) -> float:
+    """Cosine similarity between two embedding vectors.
+
+    Adapted from SakanaAI/ShinkaEvolve (Apache-2.0 License)
+    Original source: https://github.com/SakanaAI/ShinkaEvolve/blob/main/shinka/database/dbase.py#L1452
+    """
+    if not vec1 or not vec2 or len(vec1) != len(vec2):
+        return 0.0
+
+    arr1 = np.array(vec1, dtype=np.float32)
+    arr2 = np.array(vec2, dtype=np.float32)
+
+    norm_a = np.linalg.norm(arr1)
+    norm_b = np.linalg.norm(arr2)
+
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+
+    return float(np.dot(arr1, arr2) / (norm_a * norm_b))
+
+
+def llm_judge_novelty(program: Program, similar_program: Program, novelty_llm: Any) -> bool:
+    """Ask the novelty LLM whether ``program`` is novel relative to ``similar_program``.
+
+    Safe to call from both sync and async contexts (a parallel worker iteration runs
+    inside a live event loop). Returns True when the judge is unavailable or its
+    answer cannot be parsed, so callers err on the side of admitting a candidate.
+    """
+    import asyncio
+
+    from openevolve.novelty_judge import NOVELTY_SYSTEM_MSG, NOVELTY_USER_MSG
+
+    if novelty_llm is None:
+        return True
+
+    user_msg = NOVELTY_USER_MSG.format(
+        language=program.language,
+        existing_code=similar_program.code,
+        proposed_code=program.code,
+    )
+
+    try:
+        # Check if we're already in an event loop
+        try:
+            asyncio.get_running_loop()
+            # We're in an async context, need to run in a new thread
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(
+                    asyncio.run,
+                    novelty_llm.generate_with_context(
+                        system_message=NOVELTY_SYSTEM_MSG,
+                        messages=[{"role": "user", "content": user_msg}],
+                    ),
+                )
+                content: str = future.result()
+        except RuntimeError:
+            # No event loop running, safe to use asyncio.run()
+            content: str = asyncio.run(
+                novelty_llm.generate_with_context(
+                    system_message=NOVELTY_SYSTEM_MSG,
+                    messages=[{"role": "user", "content": user_msg}],
+                )
+            )
+
+        if content is None:
+            logger.warning("Novelty LLM returned empty response")
+            return True
+
+        content = content.strip()
+
+        # Parse the response
+        parsed_content = content.upper().replace("NOT_NOVEL", "NOT NOVEL")
+        NOVEL_i = parsed_content.find("NOVEL")
+        NOT_NOVEL_i = parsed_content.find("NOT NOVEL")
+
+        if NOVEL_i == -1 and NOT_NOVEL_i == -1:
+            logger.warning(f"Unexpected novelty LLM response: {content}")
+            return True  # Assume novel if we can't parse
+
+        if NOVEL_i != -1 and NOT_NOVEL_i != -1:
+            # Both found, take the one that appears first
+            is_novel = NOVEL_i < NOT_NOVEL_i
+        elif NOVEL_i != -1:
+            is_novel = True
+        else:
+            is_novel = False
+
+        return is_novel
+
+    except Exception as e:
+        logger.error(f"Error in novelty LLM check: {e}")
+
+    return True
+
+
+def evaluate_novelty(
+    program: Program,
+    programs: Dict[str, Program],
+    island_ids,
+    embedding_client,
+    similarity_threshold: float,
+    novelty_llm: Any,
+) -> Tuple[bool, Optional[List[float]]]:
+    """Decide whether ``program`` is novel against ``island_ids``.
+
+    This is the exact decision rule used by :meth:`ProgramDatabase._is_novel`, but it
+    operates on plain mappings so it can also run inside an evaluation worker before
+    the (potentially expensive) evaluation. Returns ``(is_novel, embedding)``; the
+    embedding is ``None`` when novelty checking is disabled.
+    """
+    if embedding_client is None or similarity_threshold <= 0.0:
+        # Novelty checking disabled
+        return True, None
+
+    embd = embedding_client.get_embedding(program.code)
+
+    max_smlty = float("-inf")
+    max_smlty_pid = None
+
+    for pid in island_ids:
+        other = programs.get(pid)
+        if other is None:
+            continue
+
+        if other.embedding is None:
+            logger.warning(f"Program {other.id} has no embedding, skipping similarity check")
+            continue
+
+        similarity = _cosine_similarity_vectors(embd, other.embedding)
+
+        if similarity >= max(max_smlty, similarity_threshold):
+            max_smlty = similarity
+            max_smlty_pid = pid
+
+    if max_smlty_pid is None:
+        # No similar programs found, consider it novel
+        return True, embd
+
+    return llm_judge_novelty(program, programs[max_smlty_pid], novelty_llm), embd
+
+
 class ProgramDatabase:
     """
     Database for storing and sampling programs during evolution
@@ -434,8 +577,12 @@ class ProgramDatabase:
         previous_entry = self.programs.get(program.id)
         self.programs[program.id] = program
 
-        # Novelty check before adding
-        if not self._is_novel(program.id, island_idx):
+        # Novelty check before adding. A worker that screens candidates before the
+        # expensive evaluation marks them ``_novelty_prechecked`` (and already stores
+        # the embedding), so skip the duplicate embedding/LLM judge here.
+        if not program.metadata.get("_novelty_prechecked") and not self._is_novel(
+            program.id, island_idx
+        ):
             logger.debug(
                 f"Program {program.id} failed in novelty check and won't be added in the island {island_idx}"
             )
@@ -1175,137 +1322,36 @@ class ProgramDatabase:
         return "-".join(str(c) for c in coords)
 
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
-        """
-        Adapted from SakanaAI/ShinkaEvolve (Apache-2.0 License)
-        Original source: https://github.com/SakanaAI/ShinkaEvolve/blob/main/shinka/database/dbase.py#L1452
-
-        Compute cosine similarity between two vectors.
-        """
-        if not vec1 or not vec2 or len(vec1) != len(vec2):
-            return 0.0
-
-        arr1 = np.array(vec1, dtype=np.float32)
-        arr2 = np.array(vec2, dtype=np.float32)
-
-        norm_a = np.linalg.norm(arr1)
-        norm_b = np.linalg.norm(arr2)
-
-        if norm_a == 0 or norm_b == 0:
-            return 0.0
-
-        similarity = np.dot(arr1, arr2) / (norm_a * norm_b)
-
-        return float(similarity)
+        """Compute cosine similarity between two vectors."""
+        return _cosine_similarity_vectors(vec1, vec2)
 
     def _llm_judge_novelty(self, program: Program, similar_program: Program) -> bool:
-        """
-        Use LLM to judge if a program is novel compared to a similar existing program
-        """
-        import asyncio
-
-        from openevolve.novelty_judge import NOVELTY_SYSTEM_MSG, NOVELTY_USER_MSG
-
-        user_msg = NOVELTY_USER_MSG.format(
-            language=program.language,
-            existing_code=similar_program.code,
-            proposed_code=program.code,
-        )
-
-        try:
-            # Check if we're already in an event loop
-            try:
-                loop = asyncio.get_running_loop()
-                # We're in an async context, need to run in a new thread
-                import concurrent.futures
-
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(
-                        asyncio.run,
-                        self.novelty_llm.generate_with_context(
-                            system_message=NOVELTY_SYSTEM_MSG,
-                            messages=[{"role": "user", "content": user_msg}],
-                        ),
-                    )
-                    content: str = future.result()
-            except RuntimeError:
-                # No event loop running, safe to use asyncio.run()
-                content: str = asyncio.run(
-                    self.novelty_llm.generate_with_context(
-                        system_message=NOVELTY_SYSTEM_MSG,
-                        messages=[{"role": "user", "content": user_msg}],
-                    )
-                )
-
-            if content is None or content is None:
-                logger.warning("Novelty LLM returned empty response")
-                return True
-
-            content = content.strip()
-
-            # Parse the response
-            parsed_content = content.upper().replace("NOT_NOVEL", "NOT NOVEL")
-            NOVEL_i = parsed_content.find("NOVEL")
-            NOT_NOVEL_i = parsed_content.find("NOT NOVEL")
-
-            if NOVEL_i == -1 and NOT_NOVEL_i == -1:
-                logger.warning(f"Unexpected novelty LLM response: {content}")
-                return True  # Assume novel if we can't parse
-
-            if NOVEL_i != -1 and NOT_NOVEL_i != -1:
-                # Both found, take the one that appears first
-                is_novel = NOVEL_i < NOT_NOVEL_i
-            elif NOVEL_i != -1:
-                is_novel = True
-            else:
-                is_novel = False
-
-            return is_novel
-
-        except Exception as e:
-            logger.error(f"Error in novelty LLM check: {e}")
-
-        return True
+        """Use the novelty LLM to judge whether ``program`` is novel."""
+        return llm_judge_novelty(program, similar_program, self.novelty_llm)
 
     def _is_novel(self, program_id: int, island_idx: int) -> bool:
         """
         Determine if a program is novel based on diversity to existing programs
 
         Args:
-            program: Program to check
+            program_id: ID of an already-stored program to check
             island_idx: Island index
 
         Returns:
             True if novel, False otherwise
         """
-        if self.embedding_client is None or self.similarity_threshold <= 0.0:
-            # Novelty checking disabled
-            return True
-
         program = self.programs[program_id]
-        embd = self.embedding_client.get_embedding(program.code)
-        self.programs[program_id].embedding = embd
-
-        max_smlty = float("-inf")
-        max_smlty_pid = None
-
-        for pid in self.islands[island_idx]:
-            other = self.programs[pid]
-
-            if other.embedding is None:
-                logger.warning(f"Program {other.id} has no embedding, skipping similarity check")
-                continue
-
-            similarity = self._cosine_similarity(embd, other.embedding)
-
-            if similarity >= max(max_smlty, self.similarity_threshold):
-                max_smlty = similarity
-                max_smlty_pid = pid
-
-        if max_smlty_pid is None:
-            # No similar programs found, consider it novel
-            return True
-
-        return self._llm_judge_novelty(program, self.programs[max_smlty_pid])
+        is_novel, embd = evaluate_novelty(
+            program,
+            self.programs,
+            self.islands[island_idx],
+            self.embedding_client,
+            self.similarity_threshold,
+            self.novelty_llm,
+        )
+        if embd is not None:
+            program.embedding = embd
+        return is_novel
 
     def _program_rank_key(self, program: Program) -> Tuple[int, float]:
         """

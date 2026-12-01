@@ -129,6 +129,8 @@ def _worker_init(config_dict: dict, evaluation_file: str, parent_env: dict = Non
     global _worker_llm_ensemble
     global _worker_prompt_sampler
     global _worker_event_loop
+    global _worker_embedding_client
+    global _worker_novelty_llm
 
     # A forked worker must not inherit a loop owned by the parent process.
     _worker_event_loop = None
@@ -179,6 +181,8 @@ def _worker_init(config_dict: dict, evaluation_file: str, parent_env: dict = Non
     _worker_evaluator = None
     _worker_llm_ensemble = None
     _worker_prompt_sampler = None
+    _worker_embedding_client = None
+    _worker_novelty_llm = None
 
 
 def _lazy_init_worker_components():
@@ -216,6 +220,81 @@ def _lazy_init_worker_components():
             suffix=getattr(_worker_config, "file_suffix", ".py"),
             feature_dimensions=_worker_config.database.feature_dimensions,
         )
+
+
+def _get_worker_novelty_components():
+    """Lazily build the novelty-checking components inside a worker process.
+
+    The controller normally runs the novelty check in ``database.add()`` after the
+    evaluation has completed. To screen candidates *before* evaluation (issue #439)
+    the worker needs the same embedding client and novelty LLM. The novelty LLM is
+    the generation ensemble, matching the controller which sets
+    ``config.database.novelty_llm = self.llm_ensemble``.
+    """
+    global _worker_embedding_client
+    global _worker_novelty_llm
+
+    dbc = _worker_config.database
+    if not dbc.embedding_model or dbc.similarity_threshold <= 0.0:
+        return None, None
+
+    if _worker_embedding_client is None:
+        from openevolve.embedding import EmbeddingClient
+
+        _worker_embedding_client = EmbeddingClient(dbc.embedding_model, dbc.embedding_api_base)
+
+    if _worker_novelty_llm is None:
+        from openevolve.llm.ensemble import LLMEnsemble
+
+        _worker_novelty_llm = LLMEnsemble(_worker_config.llm.models)
+
+    return _worker_embedding_client, _worker_novelty_llm
+
+
+def _precheck_novelty(
+    child_code: str,
+    child_id: str,
+    island_idx: int,
+    db_snapshot: Dict[str, Any],
+    token_usage: Optional[Dict[str, Any]],
+):
+    """Run the database's novelty rule before the expensive evaluation.
+
+    Returns ``(is_novel, embedding, checked, token_usage)``. ``checked`` is False
+    when novelty checking is disabled, in which case the caller evaluates normally.
+    """
+    embedding_client, novelty_llm = _get_worker_novelty_components()
+    if embedding_client is None:
+        return True, None, False, token_usage
+
+    from openevolve.database import Program, evaluate_novelty
+
+    island_ids = db_snapshot["islands"][island_idx]
+    known = db_snapshot["programs"]
+    programs = {pid: Program(**known[pid]) for pid in island_ids if pid in known}
+    candidate = Program(id=child_id, code=child_code, language=_worker_config.language)
+
+    try:
+        is_novel, embd = evaluate_novelty(
+            candidate,
+            programs,
+            island_ids,
+            embedding_client,
+            _worker_config.database.similarity_threshold,
+            novelty_llm,
+        )
+    except Exception as e:
+        # Never let a novelty/embedding outage block evaluation; database.add() will
+        # still run the check (and can fail the candidate there) after evaluation.
+        logger.warning(f"Pre-evaluation novelty check failed, deferring to add(): {e}")
+        return True, None, False, token_usage
+
+    if novelty_llm is not None:
+        from openevolve.llm.ensemble import add_usage, take_usage
+
+        token_usage = add_usage(token_usage, take_usage(novelty_llm))
+
+    return is_novel, embd, True, token_usage
 
 
 def _run_iteration_worker(
@@ -458,6 +537,21 @@ def _run_iteration(
         import uuid
 
         child_id = str(uuid.uuid4())
+
+        # Novelty pre-check (issue #439): reject clearly non-novel candidates before
+        # paying for their evaluation. database.add() runs the same rule afterwards,
+        # but by then the expensive evaluation has already happened. Compare against
+        # the island the child will be admitted to (the explicit target island), not
+        # the parent's island, to match add(target_island=...).
+        precheck_island = db_snapshot.get("sampling_island")
+        if precheck_island is None:
+            precheck_island = parent_island
+        is_novel, novelty_embedding, novelty_checked, token_usage = _precheck_novelty(
+            child_code, child_id, precheck_island, db_snapshot, token_usage
+        )
+        if not is_novel:
+            return _reject(error="Candidate rejected by pre-evaluation novelty check")
+
         child_metrics = _run_worker_async(_worker_evaluator.evaluate_program(child_code, child_id))
         # The evaluator's own LLM calls (use_llm_feedback) are part of this iteration's usage
         evaluator_llm = getattr(_worker_evaluator, "llm_ensemble", None)
@@ -467,6 +561,18 @@ def _run_iteration(
         artifacts = _worker_evaluator.get_pending_artifacts(child_id)
 
         # Create child program
+        child_metadata = {
+            "changes": changes_summary,
+            "parent_metrics": parent.metrics,
+            "island": parent_island,
+            "token_usage": token_usage,
+            "evolution_mode": evolution_mode,
+            "llm_model": getattr(_worker_llm_ensemble, "last_model", None),
+        }
+        if novelty_checked:
+            # Signals database.add() that the novelty rule already ran pre-evaluation.
+            child_metadata["_novelty_prechecked"] = True
+
         child_program = Program(
             id=child_id,
             code=child_code,
@@ -476,14 +582,8 @@ def _run_iteration(
             generation=parent.generation + 1,
             metrics=child_metrics,
             iteration_found=iteration,
-            metadata={
-                "changes": changes_summary,
-                "parent_metrics": parent.metrics,
-                "island": parent_island,
-                "token_usage": token_usage,
-                "evolution_mode": evolution_mode,
-                "llm_model": getattr(_worker_llm_ensemble, "last_model", None),
-            },
+            metadata=child_metadata,
+            embedding=novelty_embedding,
         )
 
         iteration_time = time.time() - iteration_start

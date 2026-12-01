@@ -1,0 +1,249 @@
+"""Tests for the pre-evaluation novelty check (issue #439).
+
+These cover the reusable decision rule (``evaluate_novelty``), the worker-side
+helper (``_precheck_novelty``) and the ``database.add()`` fast path that skips a
+second embedding/LLM call for candidates already screened before evaluation.
+"""
+
+import unittest
+from unittest.mock import MagicMock
+
+import openevolve.process_parallel as pp
+from openevolve.config import Config
+from openevolve.database import Program, ProgramDatabase, evaluate_novelty
+
+
+class _Judge:
+    def __init__(self, answer: str):
+        self.answer = answer
+        self.calls = 0
+
+    async def generate_with_context(self, system_message: str, messages: list) -> str:
+        self.calls += 1
+        return self.answer
+
+
+class TestEvaluateNoveltyRule(unittest.TestCase):
+    def _programs(self):
+        seed = Program(id="seed", code="x = 0", embedding=[1.0, 0.0])
+        return {"seed": seed}
+
+    def test_disabled_returns_novel_without_embedding(self):
+        cand = Program(id="c", code="x = 1")
+        is_novel, embd = evaluate_novelty(cand, {}, {"seed"}, None, 0.5, None)
+        self.assertTrue(is_novel)
+        self.assertIsNone(embd)
+
+    def test_below_threshold_is_novel_and_skips_llm(self):
+        cand = Program(id="c", code="x = 1")
+        client = MagicMock(get_embedding=MagicMock(return_value=[0.0, 1.0]))
+        judge = _Judge("NOT_NOVEL")
+        is_novel, embd = evaluate_novelty(cand, self._programs(), {"seed"}, client, 0.5, judge)
+        self.assertTrue(is_novel)
+        self.assertEqual(embd, [0.0, 1.0])
+        self.assertEqual(judge.calls, 0)
+
+    def test_above_threshold_uses_llm_verdict(self):
+        cand = Program(id="c", code="x = 1")
+        client = MagicMock(get_embedding=MagicMock(return_value=[1.0, 0.0]))
+        judge = _Judge("NOT_NOVEL")
+        is_novel, embd = evaluate_novelty(cand, self._programs(), {"seed"}, client, 0.5, judge)
+        self.assertFalse(is_novel)
+        self.assertEqual(embd, [1.0, 0.0])
+        self.assertEqual(judge.calls, 1)
+
+
+class TestDatabaseAdmitsPrecheckedProgram(unittest.TestCase):
+    """A program screened pre-evaluation must not be judged again in add()."""
+
+    def _make_db(self, judge, embedding=None):
+        from unittest.mock import patch
+
+        config = Config()
+        config.database.in_memory = True
+        config.database.db_path = None
+        config.database.num_islands = 1
+        config.database.population_size = 5
+        config.database.embedding_model = "text-embedding-3-small"
+        config.database.similarity_threshold = 0.5
+        config.database.novelty_llm = judge
+        with patch("openevolve.embedding.EmbeddingClient") as cls:
+            cls.return_value = MagicMock(
+                get_embedding=MagicMock(return_value=embedding or [1.0, 0.0])
+            )
+            return ProgramDatabase(config.database)
+
+    def test_prechecked_flag_skips_second_check(self):
+        judge = _Judge("NOT_NOVEL")
+        db = self._make_db(judge)
+        seed = Program(
+            id="seed", code="x = 0", embedding=[1.0, 0.0], metrics={"combined_score": 0.1}
+        )
+        self.assertEqual(db.add(seed), "seed")
+
+        # From here on, touching the embedding client is a test failure.
+        db.embedding_client = MagicMock(
+            get_embedding=MagicMock(side_effect=AssertionError("embedding must not re-run"))
+        )
+        admitted = db.add(
+            Program(
+                id="child",
+                code="x = 1",
+                parent_id="seed",
+                embedding=[1.0, 0.0],
+                metrics={"combined_score": 0.9},
+                metadata={"_novelty_prechecked": True},
+            )
+        )
+        self.assertEqual(admitted, "child")
+        self.assertEqual(judge.calls, 0)
+
+    def test_without_flag_program_is_still_rejected(self):
+        judge = _Judge("NOT_NOVEL")
+        db = self._make_db(judge)
+        db.add(
+            Program(id="seed", code="x = 0", embedding=[1.0, 0.0], metrics={"combined_score": 0.1})
+        )
+
+        rejected = db.add(
+            Program(id="child", code="x = 1", parent_id="seed", metrics={"combined_score": 0.9})
+        )
+        self.assertIsNone(rejected)
+        self.assertEqual(judge.calls, 1)
+
+
+class TestWorkerPrecheckHelper(unittest.TestCase):
+    def setUp(self):
+        self._saved_config = getattr(pp, "_worker_config", None)
+        self._saved_get = pp._get_worker_novelty_components
+        self._saved_emb = getattr(pp, "_worker_embedding_client", None)
+        self._saved_novelty = getattr(pp, "_worker_novelty_llm", None)
+        config = Config()
+        config.language = "python"
+        config.database.embedding_model = "text-embedding-3-small"
+        config.database.similarity_threshold = 0.5
+        pp._worker_config = config
+
+    def tearDown(self):
+        pp._worker_config = self._saved_config
+        pp._get_worker_novelty_components = self._saved_get
+        pp._worker_embedding_client = self._saved_emb
+        pp._worker_novelty_llm = self._saved_novelty
+
+    def _snapshot(self):
+        seed = Program(id="seed", code="x = 0", embedding=[1.0, 0.0])
+        return {
+            "programs": {"seed": seed.to_dict()},
+            "islands": [{"seed"}],
+            "current_island": 0,
+        }
+
+    def test_rejects_before_evaluation_and_reports_checked(self):
+        judge = _Judge("NOT_NOVEL")
+        client = MagicMock(get_embedding=MagicMock(return_value=[1.0, 0.0]))
+        pp._get_worker_novelty_components = lambda: (client, judge)
+
+        is_novel, embd, checked, usage = pp._precheck_novelty(
+            "x = 1", "child-id", 0, self._snapshot(), None
+        )
+        self.assertFalse(is_novel)
+        self.assertTrue(checked)
+        self.assertEqual(embd, [1.0, 0.0])
+        self.assertEqual(judge.calls, 1)
+
+    def test_disabled_when_no_embedding_model(self):
+        pp._worker_config.database.embedding_model = None
+        is_novel, embd, checked, usage = pp._precheck_novelty(
+            "x = 1", "child-id", 0, self._snapshot(), None
+        )
+        self.assertTrue(is_novel)
+        self.assertIsNone(embd)
+        self.assertFalse(checked)
+
+
+class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
+    """End-to-end of the worker decision: a rejected candidate must not be evaluated."""
+
+    class _Ensemble:
+        def __init__(self, response):
+            self.response = response
+            self.last_usage = {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "total_tokens": 2,
+                "calls": 1,
+            }
+            self.last_model = "fake"
+
+        def reseed(self, iteration):
+            pass
+
+        async def generate_with_context(self, system_message, messages):
+            return self.response
+
+    class _Sampler:
+        def build_prompt(self, **kwargs):
+            return {"system": "s", "user": "u"}
+
+    class _Evaluator:
+        def __init__(self):
+            self.calls = 0
+
+        async def evaluate_program(self, code, program_id):
+            self.calls += 1
+            raise AssertionError("evaluate_program must not run for a rejected candidate")
+
+        def get_pending_artifacts(self, program_id):
+            return None
+
+    def setUp(self):
+        self._saved = (
+            getattr(pp, "_worker_config", None),
+            getattr(pp, "_worker_llm_ensemble", None),
+            getattr(pp, "_worker_prompt_sampler", None),
+            getattr(pp, "_worker_evaluator", None),
+            pp._get_worker_novelty_components,
+        )
+        config = Config()
+        config.language = "python"
+        config.diff_based_evolution = False
+        config.enforce_evolve_blocks = False
+        config.max_code_length = 10000
+        config.database.embedding_model = "text-embedding-3-small"
+        config.database.similarity_threshold = 0.5
+        pp._worker_config = config
+        self.evaluator = self._Evaluator()
+        pp._worker_llm_ensemble = self._Ensemble("```python\ny = 1\n```")
+        pp._worker_prompt_sampler = self._Sampler()
+        pp._worker_evaluator = self.evaluator
+        client = MagicMock(get_embedding=MagicMock(return_value=[1.0, 0.0]))
+        pp._get_worker_novelty_components = lambda: (client, _Judge("NOT_NOVEL"))
+
+    def tearDown(self):
+        (
+            pp._worker_config,
+            pp._worker_llm_ensemble,
+            pp._worker_prompt_sampler,
+            pp._worker_evaluator,
+            pp._get_worker_novelty_components,
+        ) = self._saved
+
+    def test_rejected_candidate_is_not_evaluated(self):
+        seed = Program(
+            id="seed", code="x = 0", embedding=[1.0, 0.0], metrics={"combined_score": 0.1}
+        )
+        snapshot = {
+            "programs": {"seed": seed.to_dict()},
+            "islands": [{"seed"}],
+            "current_island": 0,
+            "sampling_island": 0,
+            "artifacts": {},
+            "feature_dimensions": [],
+        }
+        result = pp._run_iteration(0, snapshot, "seed", [], pp.EVOLUTION_MODE_FULL_REWRITE)
+        self.assertEqual(self.evaluator.calls, 0)
+        self.assertIn("novelty", (result.error or "").lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
