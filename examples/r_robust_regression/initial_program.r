@@ -68,16 +68,9 @@ calculate_metrics <- function(y_true, y_pred, residuals) {
   ))
 }
 
-# Main execution function
+# Standalone entrypoint (evaluator.py invokes robust_regression(X, y) directly on
+# training splits and scores the returned coefficients against held-out test data in Python)
 main <- function() {
-  # This will be called by the evaluator with test data
-  # The evaluator will provide X and y through the environment
-  
-  # Perform robust regression
   result <- robust_regression(X, y)
-  
-  # Calculate metrics
-  metrics <- calculate_metrics(y, result$predictions, result$residuals)
-  
-  return(metrics)
+  return(list(coefficients = result$coefficients))
 }
