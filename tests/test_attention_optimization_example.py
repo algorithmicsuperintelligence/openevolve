@@ -29,14 +29,18 @@ class TestAttentionOptimizationExample(unittest.TestCase):
             with (
                 patch("subprocess.run", return_value=compiled),
                 patch("random.uniform", return_value=1),
+                patch("tempfile.gettempdir", return_value=directory),
             ):
                 slower = self.module.evaluate(str(candidate))
                 faster = self.module.evaluate({"use_shared_memory": True})
+                outside = self.module.evaluate(str(EXAMPLE / "initial_program.py"))
 
         for metrics in (slower, faster):
             self.assertFalse(is_failed_evaluation(metrics), metrics)
             self.assertEqual(get_fitness_score(metrics), metrics["speedup"])
         self.assertGreater(get_fitness_score(faster), get_fitness_score(slower))
+        self.assertTrue(is_failed_evaluation(outside))
+        self.assertEqual(get_fitness_score(outside), 0.0)
 
     def test_failures_score_zero(self):
         failed_compile = subprocess.CompletedProcess([], 1, stdout="", stderr="invalid IR")

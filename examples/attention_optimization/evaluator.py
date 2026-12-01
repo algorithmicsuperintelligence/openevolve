@@ -5,6 +5,7 @@ Since real execution is failing, this uses sophisticated IR analysis for perform
 """
 
 import subprocess
+import tempfile
 import time
 import shutil
 from pathlib import Path
@@ -184,9 +185,11 @@ class MLIRAttentionEvaluator:
         try:
             # Handle different input types from OpenEvolve
             if isinstance(optimize_attention_input, str):
-                if optimize_attention_input.endswith('.py'):
+                candidate = Path(optimize_attention_input).resolve()
+                temp_dir = Path(tempfile.gettempdir()).resolve()
+                if candidate.suffix == '.py' and candidate.is_relative_to(temp_dir):
                     print(f"Loading code from: {optimize_attention_input}")
-                    with open(optimize_attention_input, encoding='utf-8') as f:
+                    with candidate.open(encoding='utf-8') as f:
                         code = f.read()
                     
                     namespace = {}

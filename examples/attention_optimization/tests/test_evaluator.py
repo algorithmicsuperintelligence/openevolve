@@ -15,8 +15,9 @@ def test_evaluator():
     try:
         sys.path.insert(0, '.')
         from evaluator import evaluate
+        from initial_program import optimize_attention
 
-        result = evaluate("initial_program.py")
+        result = evaluate(optimize_attention)
         if "error" in result:
             print(f"❌ Evaluator failed: {result['error']}")
             return False
