@@ -160,6 +160,43 @@ class TestWorkerPrecheckHelper(unittest.TestCase):
         self.assertIsNone(embd)
         self.assertFalse(checked)
 
+    def test_embedding_failure_defers_to_add(self):
+        class BoomClient:
+            def get_embedding(self, code):
+                raise RuntimeError("embedding backend down")
+
+        pp._get_worker_novelty_components = lambda: (BoomClient(), _Judge("NOT_NOVEL"))
+        is_novel, embd, checked, usage = pp._precheck_novelty(
+            "x = 1", "child-id", 0, self._snapshot(), None
+        )
+        # Must not block the iteration; database.add() re-runs the check.
+        self.assertTrue(is_novel)
+        self.assertIsNone(embd)
+        self.assertFalse(checked)
+
+    def test_novelty_llm_usage_is_merged(self):
+        class UsageJudge(_Judge):
+            def take_usage(self):
+                return {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 2,
+                    "total_tokens": 5,
+                    "calls": 1,
+                }
+
+        client = MagicMock(get_embedding=MagicMock(return_value=[1.0, 0.0]))
+        judge = UsageJudge("NOT_NOVEL")
+        pp._get_worker_novelty_components = lambda: (client, judge)
+        before = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "calls": 1}
+
+        is_novel, embd, checked, usage = pp._precheck_novelty(
+            "x = 1", "child-id", 0, self._snapshot(), before
+        )
+        self.assertFalse(is_novel)
+        self.assertEqual(judge.calls, 1)
+        self.assertEqual(usage["total_tokens"], 7)
+        self.assertEqual(usage["calls"], 2)
+
 
 class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
     """End-to-end of the worker decision: a rejected candidate must not be evaluated."""
