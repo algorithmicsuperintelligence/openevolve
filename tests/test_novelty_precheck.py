@@ -245,5 +245,30 @@ class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
         self.assertIn("novelty", (result.error or "").lower())
 
 
+class TestWorkerConfigCarriesEmbeddingSettings(unittest.TestCase):
+    """The worker must receive the embedding config, or the pre-check silently no-ops."""
+
+    def test_serialize_config_keeps_embedding_settings(self):
+        import types
+
+        from openevolve.config import DatabaseConfig
+
+        config = Config()
+        config.database.embedding_model = "text-embedding-3-small"
+        config.database.embedding_api_base = "http://127.0.0.1:9/v1"
+        config.database.similarity_threshold = 0.42
+
+        dummy = types.SimpleNamespace(file_suffix=".py")
+        data = pp.ProcessParallelController._serialize_config(dummy, config)
+
+        self.assertEqual(data["database"]["embedding_model"], "text-embedding-3-small")
+        self.assertEqual(data["database"]["embedding_api_base"], "http://127.0.0.1:9/v1")
+        self.assertAlmostEqual(data["database"]["similarity_threshold"], 0.42)
+
+        restored = DatabaseConfig(**data["database"])
+        self.assertEqual(restored.embedding_model, "text-embedding-3-small")
+        self.assertEqual(restored.embedding_api_base, "http://127.0.0.1:9/v1")
+
+
 if __name__ == "__main__":
     unittest.main()
