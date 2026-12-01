@@ -186,12 +186,15 @@ class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
             return {"system": "s", "user": "u"}
 
     class _Evaluator:
-        def __init__(self):
+        def __init__(self, reject=True):
             self.calls = 0
+            self.reject = reject
 
         async def evaluate_program(self, code, program_id):
             self.calls += 1
-            raise AssertionError("evaluate_program must not run for a rejected candidate")
+            if self.reject:
+                raise AssertionError("evaluate_program must not run for a rejected candidate")
+            return {"combined_score": 0.5}
 
         def get_pending_artifacts(self, program_id):
             return None
@@ -245,6 +248,36 @@ class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
         self.assertIn("novelty", (result.error or "").lower())
         # Counted as an expected rejection, not an evaluation failure.
         self.assertTrue(result.rejected_pre_eval)
+
+    def test_novel_candidate_is_evaluated_and_marked(self):
+        evaluator = self._Evaluator(reject=False)
+        pp._worker_evaluator = evaluator
+        self.evaluator = evaluator
+        # Orthogonal embedding: similarity 0 < 0.5, so the LLM judge must not run.
+        client = MagicMock(get_embedding=MagicMock(return_value=[0.0, 1.0]))
+        judge = _Judge("NOT_NOVEL")
+        pp._get_worker_novelty_components = lambda: (client, judge)
+
+        seed = Program(
+            id="seed", code="x = 0", embedding=[1.0, 0.0], metrics={"combined_score": 0.1}
+        )
+        snapshot = {
+            "programs": {"seed": seed.to_dict()},
+            "islands": [{"seed"}],
+            "current_island": 0,
+            "sampling_island": 0,
+            "artifacts": {},
+            "feature_dimensions": [],
+        }
+        result = pp._run_iteration(0, snapshot, "seed", [], pp.EVOLUTION_MODE_FULL_REWRITE)
+
+        self.assertIsNone(result.error)
+        self.assertFalse(result.rejected_pre_eval)
+        self.assertEqual(evaluator.calls, 1)
+        self.assertEqual(judge.calls, 0)
+        child = result.child_program_dict
+        self.assertEqual(child["embedding"], [0.0, 1.0])
+        self.assertTrue(child["metadata"].get("_novelty_prechecked"))
 
 
 class TestWorkerConfigCarriesEmbeddingSettings(unittest.TestCase):
