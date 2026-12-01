@@ -243,6 +243,8 @@ class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
         result = pp._run_iteration(0, snapshot, "seed", [], pp.EVOLUTION_MODE_FULL_REWRITE)
         self.assertEqual(self.evaluator.calls, 0)
         self.assertIn("novelty", (result.error or "").lower())
+        # Counted as an expected rejection, not an evaluation failure.
+        self.assertTrue(result.rejected_pre_eval)
 
 
 class TestWorkerConfigCarriesEmbeddingSettings(unittest.TestCase):

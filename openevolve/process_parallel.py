@@ -85,6 +85,10 @@ class SerializableResult:
     token_usage: Optional[Dict[str, Any]] = None
     # "diff" or "full_rewrite": the mode this iteration prompted and parsed with
     evolution_mode: Optional[str] = None
+    # True when the candidate was rejected by the pre-evaluation novelty check.
+    # Counted as an expected rejection (like database.add returning None), not as
+    # an evaluation failure, so it must not flip produced_no_candidates.
+    rejected_pre_eval: bool = False
 
 
 EVOLUTION_MODE_DIFF = "diff"
@@ -550,7 +554,9 @@ def _run_iteration(
             child_code, child_id, precheck_island, db_snapshot, token_usage
         )
         if not is_novel:
-            return _reject(error="Candidate rejected by pre-evaluation novelty check")
+            rejected = _reject(error="Candidate rejected by pre-evaluation novelty check")
+            rejected.rejected_pre_eval = True
+            return rejected
 
         child_metrics = _run_worker_async(_worker_evaluator.evaluate_program(child_code, child_id))
         # The evaluator's own LLM calls (use_llm_feedback) are part of this iteration's usage
@@ -697,6 +703,7 @@ class ProcessParallelController:
         self.completed_iterations = 0
         self.successful_iterations = 0
         self.length_rejected_iterations = 0
+        self.pre_eval_rejected_iterations = 0
         self.last_iteration_error: Optional[str] = None
         # True when the last run completed iterations but every one of them failed
         # before producing a candidate program
@@ -925,6 +932,7 @@ class ProcessParallelController:
         # stays at zero (e.g. the LLM endpoint is down) made no progress at all.
         successful_iterations = 0
         length_rejected_iterations = 0
+        pre_eval_rejected_iterations = 0
         self.length_rejected_iterations = 0
         self.last_iteration_error = None
         total_prompt_tokens = 0
@@ -987,7 +995,8 @@ class ProcessParallelController:
                     total_llm_calls += result.token_usage.get("calls", 1)
                     token_str = f" | tokens: {tt} (prompt: {pt}, completion: {ct})"
 
-                if result.error:
+                pre_rejected = getattr(result, "rejected_pre_eval", False)
+                if result.error and not pre_rejected:
                     self.last_iteration_error = result.error
                     if result.error.startswith("Generated code exceeds maximum length"):
                         length_rejected_iterations += 1
@@ -1007,6 +1016,15 @@ class ProcessParallelController:
                             token_usage=result.token_usage,
                             island_id=result.target_island,
                         )
+                elif pre_rejected:
+                    # Expected outcome of the pre-evaluation novelty check: the
+                    # candidate was generated but not novel enough to evaluate.
+                    pre_eval_rejected_iterations += 1
+                    mode_str = f" [{result.evolution_mode}]" if result.evolution_mode else ""
+                    logger.info(
+                        f"Iteration {completed_iteration}: rejected before evaluation "
+                        f"(novelty){mode_str}{token_str}"
+                    )
                 elif result.child_program_dict:
                     successful_iterations += 1
 
@@ -1334,11 +1352,13 @@ class ProcessParallelController:
         self.completed_iterations = completed_iterations
         self.successful_iterations = successful_iterations
         self.length_rejected_iterations = length_rejected_iterations
+        self.pre_eval_rejected_iterations = pre_eval_rejected_iterations
         # An interrupted run is not a failed one. Evaluated here, before stop()
         # sets the shutdown event as part of normal cleanup.
         self.produced_no_candidates = (
             completed_iterations > 0
             and successful_iterations == 0
+            and pre_eval_rejected_iterations == 0
             and not self.shutdown_event.is_set()
         )
         if length_rejected_iterations > 0 and (
