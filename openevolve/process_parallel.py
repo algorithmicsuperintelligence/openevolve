@@ -1384,6 +1384,13 @@ class ProcessParallelController:
                 f"(prompt_tokens={total_prompt_tokens}, completion_tokens={total_completion_tokens})"
             )
 
+        if pre_eval_rejected_iterations > 0:
+            logger.info(
+                f"🛡️ {pre_eval_rejected_iterations}/{completed_iterations} iterations were "
+                "rejected by the pre-evaluation novelty check; those candidates were "
+                "not evaluated (compute saved)."
+            )
+
         return self.database.get_best_program()
 
     def _submit_iteration(
