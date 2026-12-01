@@ -20,6 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+import numpy as np
+
 from openevolve.config import EvaluatorConfig
 from openevolve.database import ProgramDatabase
 from openevolve.evaluation_result import EvaluationResult
@@ -28,6 +30,20 @@ from openevolve.prompt.sampler import PromptSampler
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import get_fitness_score, is_failed_evaluation
+
+
+def _native_metric_value(value: Any) -> Any:
+    """Return a JSON-serializable native Python value for one metric.
+
+    Evaluators commonly return numpy scalars (np.float64/int64/bool_) or arrays; those
+    are not JSON-serializable and would break checkpoint and evolution-trace export.
+    """
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return value
+
 
 logger = logging.getLogger(__name__)
 
@@ -520,7 +536,7 @@ class Evaluator:
                 )
 
                 # Return just metrics for backward compatibility
-                return eval_result.metrics
+                return {k: _native_metric_value(v) for k, v in eval_result.metrics.items()}
 
             except asyncio.TimeoutError:
                 # Handle timeout specially - don't retry, just return timeout result

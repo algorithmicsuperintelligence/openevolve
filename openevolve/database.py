@@ -88,6 +88,13 @@ def _copy_field_value(value: Any) -> Any:
         return tuple(_copy_field_value(v) for v in value)
     if is_dataclass(value) and not isinstance(value, type):
         return asdict(value)
+    if isinstance(value, np.generic):
+        # numpy scalars (np.float64, np.int64, np.bool_, ...) are not JSON
+        # serializable; evaluators that return them would otherwise break
+        # checkpointing, which json.dumps() the Program.to_dict() output.
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
     return copy.deepcopy(value)
 
 
