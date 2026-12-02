@@ -5,6 +5,7 @@ This module provides functionality to log detailed traces of program evolution,
 capturing state-action-reward transitions for RL training and analysis.
 """
 
+import base64
 import json
 import logging
 import math
@@ -21,6 +22,24 @@ from openevolve.utils.trace_export_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _json_safe_artifacts(value: Any) -> Any:
+    """Recursively encode bytes inside trace artifacts for JSON export.
+
+    EvaluationResult.artifacts is Dict[str, Union[str, bytes]] and is passed
+    unchanged to EvolutionTracer.log_trace(), so binary artifacts end up in the
+    trace. json.dump() rejects bytes, which made every JSON/JSONL (and HDF5 dict)
+    export raise TypeError. Use the same {"__bytes__": base64} encoding that the
+    database uses for checkpoints, so the payload stays lossless.
+    """
+    if isinstance(value, bytes):
+        return {"__bytes__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {key: _json_safe_artifacts(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_artifacts(item) for item in value]
+    return value
 
 
 @dataclass
@@ -47,8 +66,11 @@ class EvolutionTrace:
     metadata: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert trace to dictionary format"""
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        """Convert trace to dictionary format, JSON-safe for binary artifacts."""
+        trace = {k: v for k, v in asdict(self).items() if v is not None}
+        if trace.get("artifacts") is not None:
+            trace["artifacts"] = _json_safe_artifacts(trace["artifacts"])
+        return trace
 
     def calculate_improvement(self) -> Dict[str, float]:
         """Calculate improvement deltas between parent and child metrics"""
