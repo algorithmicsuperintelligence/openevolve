@@ -160,7 +160,10 @@ async def _run_coevolution(
     output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = output_dir / "coevolution.json"
     names = list(populations)
-    seeds = {name: Path(spec.initial_program).read_text() for name, spec in populations.items()}
+    seeds = {
+        name: Path(spec.initial_program).read_text(encoding="utf-8")
+        for name, spec in populations.items()
+    }
     identity = {
         "evaluation_id": evaluation_id,
         "populations": [
@@ -238,7 +241,7 @@ async def _run_coevolution(
         engine = None
         try:
             seed_file = attempt / ("initial" + Path(spec.initial_program).suffix)
-            seed_file.write_text(seeds[name])
+            seed_file.write_text(seeds[name], encoding="utf-8")
             engine = OpenEvolve(str(seed_file), evaluation_file, config, str(attempt))
             # Rebuild the grid, archive, feature statistics and best references
             # from freshly evaluated retained programs, rather than changing only
