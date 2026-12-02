@@ -9,6 +9,7 @@ treated as a failure by the failure gate, skipping LLM feedback.
 """
 
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -64,6 +65,30 @@ class TestNumpyFailureGates(unittest.TestCase):
 
         self.assertIs(metrics["timeout"], True)
         self.assertIs(evaluator.get_pending_artifacts("p2").get("timeout"), True)
+
+    def test_nested_numpy_metrics_are_native(self):
+        evaluator = make_evaluator(
+            "import numpy as np\n"
+            "def evaluate(program_path):\n"
+            "    return {'combined_score': np.float32(0.9),\n"
+            "            'case_scores': [np.float32(0.1), np.int64(2)],\n"
+            "            'breakdown': {'error': np.float32(0.0)},\n"
+            "            'pair': (np.int64(1), np.float32(0.5))}\n",
+            cascade_evaluation=False,
+        )
+
+        metrics = asyncio.run(evaluator.evaluate_program(PROGRAM, "p5"))
+
+        self.assertEqual(len(metrics["case_scores"]), 2)
+        self.assertAlmostEqual(metrics["case_scores"][0], 0.1, places=5)
+        self.assertIs(type(metrics["case_scores"][0]), float)
+        self.assertEqual(metrics["case_scores"][1], 2)
+        self.assertIs(type(metrics["case_scores"][1]), int)
+        self.assertEqual(metrics["breakdown"], {"error": 0.0})
+        self.assertIs(type(metrics["breakdown"]["error"]), float)
+        self.assertEqual(metrics["pair"], [1, 0.5])
+        # Trace export json.dumps() the metrics; nested numpy used to escape it.
+        json.dumps(metrics)
 
 
 class TestNumpyCascadeMetrics(unittest.TestCase):

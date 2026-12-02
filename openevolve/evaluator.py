@@ -37,11 +37,17 @@ def _native_metric_value(value: Any) -> Any:
 
     Evaluators commonly return numpy scalars (np.float64/int64/bool_) or arrays; those
     are not JSON-serializable and would break checkpoint and evolution-trace export.
+    Containers are normalized recursively, so per-case score lists or breakdown dicts
+    built from numpy values stay JSON-safe too.
     """
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, np.ndarray):
         return value.tolist()
+    if isinstance(value, dict):
+        return {key: _native_metric_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_native_metric_value(item) for item in value]
     return value
 
 
