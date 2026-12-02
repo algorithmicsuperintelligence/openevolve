@@ -494,13 +494,20 @@ def extract_evolution_trace_from_checkpoint(
             trace.parent_code = parent.get("code", "")
             trace.child_code = prog.get("code", "")
 
-        # Add prompts if available and requested
+        # Add prompts if available and requested. Checkpointed programs store them
+        # as {template_key: {"system", "user", "responses"}}; take the template
+        # entry for this iteration.
         if include_prompts:
-            # Check for prompt data in the program
-            if "prompts" in prog:
-                # Prompts might be stored in the program data
-                trace.prompt = prog["prompts"].get("prompt")
-                trace.llm_response = prog["prompts"].get("response")
+            prompts = prog.get("prompts") or {}
+            for prompt_data in prompts.values():
+                if not isinstance(prompt_data, dict):
+                    continue
+                trace.prompt = {
+                    key: prompt_data[key] for key in ("system", "user") if key in prompt_data
+                } or None
+                responses = prompt_data.get("responses") or []
+                trace.llm_response = responses[0] if responses else None
+                break
 
         # Calculate improvement
         trace.improvement_delta = trace.calculate_improvement()
