@@ -37,11 +37,17 @@ def _native_metric_value(value: Any) -> Any:
 
     Evaluators commonly return numpy scalars (np.float64/int64/bool_) or arrays; those
     are not JSON-serializable and would break checkpoint and evolution-trace export.
+    Containers are normalized recursively, so per-case score lists or breakdown dicts
+    built from numpy values stay JSON-safe too.
     """
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, np.ndarray):
         return value.tolist()
+    if isinstance(value, dict):
+        return {key: _native_metric_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_native_metric_value(item) for item in value]
     return value
 
 
@@ -595,15 +601,24 @@ class Evaluator:
             EvaluationResult instance
         """
         if isinstance(result, dict):
-            # Backward compatibility - wrap dict in EvaluationResult
-            return EvaluationResult.from_dict(result)
+            metrics = result
+            artifacts = {}
         elif isinstance(result, EvaluationResult):
-            # New format - use directly
-            return result
+            metrics = result.metrics
+            artifacts = result.artifacts
         else:
             # Error case - return error metrics
             logger.warning(f"Unexpected evaluation result type: {type(result)}")
             return EvaluationResult(metrics={"error": 0.0})
+
+        # Normalize here, the single entry point for direct and cascade results, so
+        # cascade thresholds and stage merging never see numpy scalars/arrays.
+        # np.float32 is not a float subclass, so a numpy combined_score used to fail
+        # the threshold and np.int64/np.float32 metrics were dropped when merging.
+        return EvaluationResult(
+            metrics={key: _native_metric_value(value) for key, value in metrics.items()},
+            artifacts=artifacts,
+        )
 
     def get_pending_artifacts(self, program_id: str) -> Optional[Dict[str, Union[str, bytes]]]:
         """
