@@ -50,8 +50,12 @@ class TestFeatureStatsSerialization(unittest.TestCase):
         self.assertEqual(stats["length"]["values"], [3])
         self.assertIs(type(stats["length"]["values"][0]), int)
         self.assertEqual(stats["length"]["min"], 3)
+        self.assertIs(type(stats["length"]["min"]), int)
+        self.assertIs(type(stats["length"]["max"]), int)
         self.assertAlmostEqual(stats["ratio"]["values"][0], 0.25)
         self.assertIs(type(stats["ratio"]["values"][0]), float)
+        self.assertAlmostEqual(stats["ratio"]["min"], 0.25)
+        self.assertIs(type(stats["ratio"]["min"]), float)
 
     def test_saved_statistics_load_back(self):
         with tempfile.TemporaryDirectory() as directory:
