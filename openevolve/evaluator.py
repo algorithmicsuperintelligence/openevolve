@@ -595,15 +595,24 @@ class Evaluator:
             EvaluationResult instance
         """
         if isinstance(result, dict):
-            # Backward compatibility - wrap dict in EvaluationResult
-            return EvaluationResult.from_dict(result)
+            metrics = result
+            artifacts = {}
         elif isinstance(result, EvaluationResult):
-            # New format - use directly
-            return result
+            metrics = result.metrics
+            artifacts = result.artifacts
         else:
             # Error case - return error metrics
             logger.warning(f"Unexpected evaluation result type: {type(result)}")
             return EvaluationResult(metrics={"error": 0.0})
+
+        # Normalize here, the single entry point for direct and cascade results, so
+        # cascade thresholds and stage merging never see numpy scalars/arrays.
+        # np.float32 is not a float subclass, so a numpy combined_score used to fail
+        # the threshold and np.int64/np.float32 metrics were dropped when merging.
+        return EvaluationResult(
+            metrics={key: _native_metric_value(value) for key, value in metrics.items()},
+            artifacts=artifacts,
+        )
 
     def get_pending_artifacts(self, program_id: str) -> Optional[Dict[str, Union[str, bytes]]]:
         """
