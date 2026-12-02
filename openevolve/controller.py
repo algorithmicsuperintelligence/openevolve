@@ -641,7 +641,9 @@ class OpenEvolve:
                         "generation": best_program.generation,
                         "iteration": best_program.iteration_found,
                         "current_iteration": iteration,
-                        "metrics": best_program.metrics,
+                        # Program.to_dict() normalizes numpy metric values, so this
+                        # stays JSON-serializable for Programs added outside the evaluator.
+                        "metrics": best_program.to_dict()["metrics"],
                         "language": best_program.language,
                         "timestamp": best_program.timestamp,
                         "saved_at": time.time(),
@@ -734,7 +736,9 @@ class OpenEvolve:
                     "iteration": program.iteration_found,
                     "timestamp": program.timestamp,
                     "parent_id": program.parent_id,
-                    "metrics": program.metrics,
+                    # Program.to_dict() normalizes numpy metric values, so this stays
+                    # JSON-serializable for Programs added outside the evaluator.
+                    "metrics": program.to_dict()["metrics"],
                     "language": program.language,
                     "saved_at": time.time(),
                 },
