@@ -2685,10 +2685,12 @@ class ProgramDatabase:
                 if key == "values":
                     # Limit size to prevent excessive memory usage
                     # Keep only the most recent 100 values for percentile calculations
-                    if isinstance(value, list) and len(value) > 100:
-                        serialized_stats[key] = value[-100:]
-                    else:
-                        serialized_stats[key] = value
+                    recent = value[-100:] if isinstance(value, list) and len(value) > 100 else value
+                    # Feature values can be numpy scalars when Programs are built
+                    # outside the evaluator; they are not JSON serializable.
+                    if isinstance(recent, list):
+                        recent = [item.item() if hasattr(item, "item") else item for item in recent]
+                    serialized_stats[key] = recent
                 else:
                     # Convert numpy types to Python native types
                     if hasattr(value, "item"):  # numpy scalar
