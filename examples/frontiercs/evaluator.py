@@ -142,6 +142,29 @@ def _run_case(binary, checker, in_path, ans_path, limit_s, workdir):
     return max(0.0, min(1.0, float(m.group(1)))), (verdict[0] if verdict else "")
 
 
+def _select_cases(cases, n):
+    """Deterministically spread n cases across the sorted list.
+
+    Taking the first n would bias the evaluation subset toward the smallest
+    inputs (case numbering correlates with size in Frontier-CS): a pilot run
+    evolved heuristics that passed all 12 small training cases and then
+    timed out on 10 of the 70 full cases. A spread covers the difficulty
+    range.
+    """
+    if n >= len(cases):
+        return list(cases)
+    if n == 1:
+        return [cases[0]]
+    step = (len(cases) - 1) / (n - 1)
+    picked, seen = [], set()
+    for i in range(n):
+        idx = round(i * step)
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(cases[idx])
+    return picked
+
+
 def evaluate(program_path, problem_dir=None, num_cases=None, full=False):
     """Score an evolved C++ solution against a Frontier-CS problem.
 
@@ -173,7 +196,7 @@ def evaluate(program_path, problem_dir=None, num_cases=None, full=False):
         raise RuntimeError(f"no test cases found in {problem_dir}/testdata")
     if not full:
         n = num_cases or DEFAULT_NUM_CASES
-        cases = cases[:n]
+        cases = _select_cases(cases, n)
 
     metrics = {
         "combined_score": 0.0,

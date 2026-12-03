@@ -80,14 +80,36 @@ container or batch job - when running this against untrusted code at scale.
 
 ## Results
 
-Pilot runs against `problems/0` (polyomino packing, human-best reference
-seed scoring 0.604 on every case at the time of writing):
+Pilot against `problems/0` (polyomino packing; the seed is the shipped
+human-best reference, which scores 0.604 - the checker's anchor - on every
+case). One 40-iteration run, GLM-5.3 + DeepSeek-V4.1-Flash behind an
+OpenAI-compatible endpoint, 12-case evaluation subset:
 
-| run | iterations | subset mean | full 70-case mean |
-|---|---|---|---|
-| seed (reference) | - | 0.604 | 0.604 |
-| evolved | 40 | _to be filled by the pilot run_ | _..._ |
+| program | 12-case subset | full 70 cases |
+|---|---|---|
+| seed (human-best reference) | 0.6044 | 0.6040 (all cases valid) |
+| evolved best (found at iteration 9) | 0.6045 | 0.5177 (10 of 70 cases over the 2s limit) |
 
-(The pilot table is filled in by the contributor run; the harness itself is
-the contribution - report whatever direction the numbers go, per the
-background_blur lesson.)
+Two honest findings:
+
+1. **The human-best reference was not improved.** The best evolved candidate
+   gained +0.0001 on the training subset (scoring noise). Its actual changes
+   were real - deterministic golden-ratio seeding plus three alternative
+   placement-order heuristics - but on the full test set the extra search
+   passes exceed the 2s time limit on mid-size inputs the small-case subset
+   never showed it.
+2. **Subset selection matters.** The first pilot evaluated the first 12 cases
+   by numeric order, which are the smallest inputs; the winner overfit them.
+   This is the same lesson as the repo's `background_blur` example. The
+   evaluator now spreads its deterministic subset across the sorted case
+   list (smallest to largest), and `FCS_FULL=1` verification of any winner
+   remains the last step before believing a score.
+
+Iteration errors in the pilot: 13 "LLM returned None response" (the flash
+model spent its entire 32k completion budget on reasoning and returned no
+content), 7 no-valid-diffs, 2 malformed diff delimiters - all scored zero
+and were discarded by the gates, as designed.
+
+The harness - evaluator, sandboxed execution, spread subsets, full-case
+verification - is the contribution; the numbers above are the evidence, in
+whichever direction they went.
