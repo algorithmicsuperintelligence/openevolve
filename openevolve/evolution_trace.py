@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+import numpy as np
+
 from openevolve.utils.trace_export_utils import (
     append_trace_jsonl,
     export_traces,
@@ -25,14 +27,22 @@ logger = logging.getLogger(__name__)
 
 
 def _json_safe_artifacts(value: Any) -> Any:
-    """Recursively encode bytes inside trace artifacts for JSON export.
+    """Recursively normalize bytes and numpy payloads inside trace artifacts.
 
     EvaluationResult.artifacts is Dict[str, Union[str, bytes]] and is passed
     unchanged to EvolutionTracer.log_trace(), so binary artifacts end up in the
     trace. json.dump() rejects bytes, which made every JSON/JSONL (and HDF5 dict)
     export raise TypeError. Use the same {"__bytes__": base64} encoding that the
     database uses for checkpoints, so the payload stays lossless.
+
+    Evaluators also attach numpy payloads (grids, per-case scores) despite the
+    type hint. Those are not JSON serializable either, and log_trace() swallows
+    the resulting TypeError, silently stopping tracing for the rest of the run.
     """
+    if isinstance(value, np.generic):
+        return _json_safe_artifacts(value.item())
+    if isinstance(value, np.ndarray):
+        return _json_safe_artifacts(value.tolist())
     if isinstance(value, bytes):
         return {"__bytes__": base64.b64encode(value).decode("ascii")}
     if isinstance(value, dict):

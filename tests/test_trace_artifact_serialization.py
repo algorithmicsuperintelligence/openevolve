@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from openevolve.evolution_trace import EvolutionTrace
 from openevolve.utils.trace_export_utils import (
     append_trace_jsonl,
@@ -85,6 +87,32 @@ class TestTraceArtifactSerialization(unittest.TestCase):
 
         self.assertEqual(exported["traces"][0]["artifacts"]["text"], "ok")
         self.assertIn("__bytes__", exported["traces"][0]["artifacts"]["blob"])
+
+    def test_to_dict_normalizes_numpy_artifacts(self):
+        grid = np.array([[0, 1], [2, 3]], dtype=np.float32)
+        trace = EvolutionTrace(
+            iteration=4,
+            timestamp=124.0,
+            parent_id="parent",
+            child_id="child",
+            parent_metrics={"combined_score": 1.0},
+            child_metrics={"combined_score": 2.0},
+            artifacts={
+                "grid": grid,
+                "score": np.float32(0.5),
+                "mask": np.bool_(True),
+                "nested": [np.int64(3)],
+            },
+        )
+
+        encoded = json.loads(json.dumps(trace.to_dict()))
+
+        self.assertEqual(encoded["artifacts"]["grid"], [[0.0, 1.0], [2.0, 3.0]])
+        self.assertEqual(encoded["artifacts"]["score"], 0.5)
+        self.assertIs(encoded["artifacts"]["mask"], True)
+        self.assertEqual(encoded["artifacts"]["nested"], [3])
+        # The in-memory payload is not mutated by serialization.
+        self.assertIsInstance(trace.artifacts["grid"], np.ndarray)
 
     @unittest.skipUnless(H5PY_AVAILABLE, "h5py is not installed")
     def test_hdf5_export_accepts_binary_artifacts(self):
