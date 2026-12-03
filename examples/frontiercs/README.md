@@ -80,36 +80,34 @@ container or batch job - when running this against untrusted code at scale.
 
 ## Results
 
-Pilot against `problems/0` (polyomino packing; the seed is the shipped
-human-best reference, which scores 0.604 - the checker's anchor - on every
-case). One 40-iteration run, GLM-5.3 + DeepSeek-V4.1-Flash behind an
-OpenAI-compatible endpoint, 12-case evaluation subset:
+Two 40-iteration pilots against `problems/0` (polyomino packing; the seed is
+the shipped human-best reference, which scores 0.604 - the checker's anchor -
+on every case). GLM-5.3 + DeepSeek-V4.1-Flash behind an OpenAI-compatible
+endpoint, 12-case evaluation subsets:
 
-| program | 12-case subset | full 70 cases |
-|---|---|---|
-| seed (human-best reference) | 0.6044 | 0.6040 (all cases valid) |
-| evolved best (found at iteration 9) | 0.6045 | 0.5177 (10 of 70 cases over the 2s limit) |
+| run | subset | full 70 cases | best candidate |
+|---|---|---|---|
+| seed (human-best reference) | 0.6044 | 0.6040, all valid | - |
+| pilot 1 (first-12 subset) | 0.6045 | 0.5177, 10/70 over the 2s limit | deterministic seeding + extra ordering heuristics |
+| pilot 2 (spread subset) | 0.6045 | 0.6040, all valid | deterministic seeding + 4-strategy ordering portfolio |
 
-Two honest findings:
+Findings, in whichever direction the numbers went:
 
-1. **The human-best reference was not improved.** The best evolved candidate
-   gained +0.0001 on the training subset (scoring noise). Its actual changes
-   were real - deterministic golden-ratio seeding plus three alternative
-   placement-order heuristics - but on the full test set the extra search
-   passes exceed the 2s time limit on mid-size inputs the small-case subset
-   never showed it.
-2. **Subset selection matters.** The first pilot evaluated the first 12 cases
-   by numeric order, which are the smallest inputs; the winner overfit them.
-   This is the same lesson as the repo's `background_blur` example. The
-   evaluator now spreads its deterministic subset across the sorted case
-   list (smallest to largest), and `FCS_FULL=1` verification of any winner
-   remains the last step before believing a score.
+1. **The human-best reference was not improved.** Both pilots' best
+   candidates gained +0.0001 on their training subsets (scoring noise); on
+   the full test set the second pilot's winner exactly matches the reference
+   (0.6040, all 70 cases valid). Forty iterations do not beat a tuned
+   human-best submission on an unsolved problem.
+2. **Evaluation-subset selection is part of the evaluator.** Pilot 1 scored
+   the first 12 cases by numeric order - the smallest inputs - and its
+   winner overfit them: the added search passes exceeded the 2s time limit
+   on 10 of 70 full cases. The evaluator now spreads its deterministic
+   subset across the sorted case list, and pilot 2's winner, selected under
+   that subset, generalizes cleanly. Same lesson as this repo's
+   `background_blur` example: the evaluator is the product.
 
-Iteration errors in the pilot: 13 "LLM returned None response" (the flash
-model spent its entire 32k completion budget on reasoning and returned no
-content), 7 no-valid-diffs, 2 malformed diff delimiters - all scored zero
-and were discarded by the gates, as designed.
-
-The harness - evaluator, sandboxed execution, spread subsets, full-case
-verification - is the contribution; the numbers above are the evidence, in
-whichever direction they went.
+Iteration errors across the two pilots: 29 "LLM returned None response"
+(the flash model spent its entire 32k completion budget on reasoning and
+returned no content), 18 no-valid-diffs, 6 malformed diff delimiters, 1
+non-matching SEARCH block - all scored zero and discarded by the gates, as
+designed.
