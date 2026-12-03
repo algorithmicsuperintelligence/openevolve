@@ -1,0 +1,59 @@
+# OpenEvolve configuration for the ALE-Bench example (issue #78).
+# Fitness is the ALE-Bench absolute score (judge-computed, per-case, inside
+# ALE-Bench's own Docker judge containers); compilation/internal errors
+# score 0. Problem selection: evaluator_args below, or ALE_PROBLEM/ALE_WORKERS.
+max_iterations: 40
+checkpoint_interval: 5
+checkpoint_on_improvement: true
+random_seed: 42
+
+llm:
+  primary_model: "gemini-2.5-flash-lite"
+  primary_model_weight: 0.8
+  secondary_model: "gemini-2.5-flash"
+  secondary_model_weight: 0.2
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  temperature: 0.7
+  max_tokens: 16000
+  timeout: 120
+
+prompt:
+  system_message: |
+    You are a world-class algorithm engineer competing in an AtCoder
+    Heuristic Contest problem. The evaluator artifacts contain the problem
+    statement and, after each evaluation, the judge's feedback for your
+    current program: the verdict of its worst case and its stderr.
+
+    Scoring: the judge compiles your C++23 program, runs it on generated
+    test cases inside containers, and reports an absolute score. Higher is
+    better; compilation errors, runtime errors, time-limit or memory-limit
+    violations score zero on those cases. The time limit is typically 2
+    seconds per case and the memory limit 1024 MB.
+
+    Worth trying:
+    * Start from a correct, compiling solution that produces valid output,
+      then improve the heuristic step by step.
+    * Greedy and local-search approaches with deterministic, fixed-seed
+      randomness; keep within the time limit using std::chrono.
+    * Read the judge feedback artifacts carefully: they name the failing
+      verdict and show stderr, which usually pinpoints the bug.
+    * Prefer small diffs that keep the current score while improving it.
+  num_top_programs: 3
+  num_diverse_programs: 2
+
+database:
+  population_size: 100
+  archive_size: 30
+  num_islands: 3
+
+evaluator:
+  timeout: 600
+  parallel_evaluations: 1
+  cascade_evaluation: false
+  evaluator_args:
+    problem_id: "ahc046"
+    num_workers: 4
+
+diff_based_evolution: true
+enforce_evolve_blocks: true
+max_code_length: 40000

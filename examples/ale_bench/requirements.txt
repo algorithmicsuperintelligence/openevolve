@@ -1,0 +1,4 @@
+# ale-bench is not on PyPI (git install) and requires Python >= 3.11 plus a
+# running Docker daemon; problem data downloads from the HuggingFace Hub on
+# first use. See README.md.
+ale-bench @ git+https://github.com/SakanaAI/ALE-Bench.git
