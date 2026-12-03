@@ -1,0 +1,58 @@
+# OpenEvolve configuration for the Frontier-CS algorithmic-track benchmark.
+# Fitness is the checker's mean "points" (continuous partial credit in [0,1])
+# over a deterministic subset of the problem's test cases; the problem to run
+# against is selected via FCS_PROBLEM_DIR (or evaluator_args) - see README.md.
+max_iterations: 40
+checkpoint_interval: 10
+random_seed: 42
+
+llm:
+  primary_model: "gemini-2.5-flash-lite"
+  primary_model_weight: 0.8
+  secondary_model: "gemini-2.5-flash"
+  secondary_model_weight: 0.2
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  temperature: 0.7
+  max_tokens: 16000
+  timeout: 120
+
+prompt:
+  system_message: |
+    You are an expert competitive programmer evolving a C++ solution for a
+    Frontier-CS benchmark problem. The evaluator artifacts include the
+    problem statement, the current program, and its per-case checker scores.
+
+    Scoring: a testlib-style checker awards continuous partial credit
+    ("points" in [0,1]) per test case; your fitness is the mean over the
+    evaluated cases plus a worst-case (min) signal. The problem's time limit
+    (typically 2s) is enforced per case: an overrun scores zero for that
+    case.
+
+    Worth trying:
+    * Improve the search/heuristic quality: better packing, ordering,
+      simulated annealing or local search within the time budget using
+      std::chrono steady_clock.
+    * Keep the output format exactly as the checker expects; broken output
+      scores zero. Invalid or crashing solutions score zero on that case.
+    * Deterministic, seeded randomness only (fixed seed constants), so
+      scores are reproducible across evaluations.
+    * Prefer small, safe diffs that keep the current score while improving
+      the worst cases.
+  num_top_programs: 3
+  num_diverse_programs: 2
+
+database:
+  population_size: 100
+  archive_size: 30
+  num_islands: 3
+  # MAP-Elites over worst-case robustness in addition to fitness
+  feature_dimensions: ["min_points"]
+
+evaluator:
+  timeout: 600
+  parallel_evaluations: 1
+  cascade_evaluation: false
+
+diff_based_evolution: true
+enforce_evolve_blocks: true
+max_code_length: 40000
