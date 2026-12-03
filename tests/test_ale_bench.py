@@ -187,6 +187,30 @@ class ALEBenchExampleTests(unittest.TestCase):
         self.assertEqual(r.metrics["combined_score"], 3.0)
         self.assertEqual(self.fake.start_calls[-1][1], 9)
 
+    def test_problem_context_from_cached_zip(self):
+        import zipfile as zf
+
+        cache = tempfile.mkdtemp(prefix="ale-cache-")
+        snap = os.path.join(cache, "datasets--SakanaAI--ALE-Bench", "snapshots", "abc123")
+        os.makedirs(snap)
+        # the real dataset zips store entries with a double slash
+        with zf.ZipFile(os.path.join(snap, "tprob.zip"), "w") as z:
+            z.writestr("tprob//statement_en.md", "# Task\nPlace the pieces.")
+            z.writestr("tprob//example_input.txt", "3\n1 2 3\n")
+            z.writestr("tprob//example_output.txt", "1 2 3\n")
+        os.environ["ALE_CACHE_DIR"] = cache
+        self.evaluator._STATEMENT_CACHE.clear()
+        try:
+            ctx = self.evaluator._problem_context("tprob")
+            self.assertIn("# Task", ctx["statement"])
+            self.assertIn("input:", ctx["example_io"])
+            self.assertIn("1 2 3", ctx["example_io"])
+            # unknown problem: empty context, no exception
+            self.assertEqual(self.evaluator._problem_context("nope"), {})
+        finally:
+            os.environ.pop("ALE_CACHE_DIR", None)
+            self.evaluator._STATEMENT_CACHE.clear()
+
     def test_program_text_passed_through_with_markers(self):
         self.evaluate(FakeResult([FakeCase(absolute_score=1)]))
         assert self.fake.last_session is not None

@@ -44,6 +44,59 @@ from openevolve.evaluation_result import EvaluationResult
 DEFAULT_PROBLEM = "ahc046"
 DEFAULT_WORKERS = 4
 FEEDBACK_CAP = 3000
+STATEMENT_CAP = 8000
+_STATEMENT_CACHE: dict = {}
+
+
+def _problem_context(problem_id):
+    """Statement + example I/O from the cached ALE-Bench dataset zip.
+
+    ALE-Bench downloads each problem as ``<problem_id>.zip`` into the local
+    HuggingFace cache; the English statement is markdown and flows into the
+    evolution prompts as an evaluator artifact. Returns {} when the cache
+    has not been populated yet (the first evaluation downloads it).
+    """
+    if problem_id in _STATEMENT_CACHE:
+        return _STATEMENT_CACHE[problem_id]
+    import glob
+    import zipfile
+
+    cache = os.environ.get("ALE_CACHE_DIR") or os.path.expanduser("~/.cache/ale-bench")
+    pattern = os.path.join(
+        cache, "datasets--SakanaAI--ALE-Bench", "snapshots", "*", problem_id + ".zip"
+    )
+    context: dict = {}
+    for zip_path in sorted(glob.glob(pattern)):
+        try:
+            with zipfile.ZipFile(zip_path) as z:
+                # the dataset zips store entries with a double slash
+                # ("<problem>//<file>"); normalize for lookup, read the
+                # original name
+                members = {name.replace("//", "/"): name for name in z.namelist()}
+
+                def _text(member, cap):
+                    if member not in members:
+                        return None
+                    return z.read(members[member]).decode("utf-8", errors="replace")[:cap]
+
+                statement = _text(problem_id + "/statement_en.md", STATEMENT_CAP)
+                if statement is not None:
+                    context["statement"] = statement
+                example = []
+                for member, label, cap in (
+                    ("example_input.txt", "input", 800),
+                    ("example_output.txt", "output", 400),
+                ):
+                    text = _text(problem_id + "/" + member, cap)
+                    if text is not None:
+                        example.append(label + ":\n" + text)
+                if example:
+                    context["example_io"] = "\n".join(example)
+                break
+        except Exception:
+            continue
+    _STATEMENT_CACHE[problem_id] = context
+    return context
 
 
 def _resolve(evaluator_kwargs):
@@ -91,6 +144,7 @@ def evaluate(program_path, problem_id=None, num_workers=None):
         "max_memory_mib": 0.0,
     }
     artifacts = {"problem": problem_id}
+    artifacts.update(_problem_context(problem_id))
 
     try:
         session_path = _session_file(problem_id)
