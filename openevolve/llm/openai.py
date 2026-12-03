@@ -287,6 +287,30 @@ class OpenAILLM(LLMInterface):
             content = "".join(chunk["text"] for chunk in content if chunk.get("type") == "text")
             if not content:
                 raise ValueError("API returned no text content in response chunks")
+        if content is None:
+            # Null content has several causes: a thinking model can spend
+            # the entire completion budget on reasoning, but filters and
+            # endpoint quirks can also return no text. Report the facts and
+            # give budget advice only when the evidence supports it.
+            usage = getattr(response, "usage", None)
+            completion_tokens = getattr(usage, "completion_tokens", None)
+            limit = params.get("max_completion_tokens") or params.get("max_tokens")
+            facts = (
+                f"{self.model} returned no content (content=None, "
+                f"completion_tokens={completion_tokens}, max_tokens={limit}, "
+                f"finish_reason={finish_reason})"
+            )
+            budget_exhausted = finish_reason == "length" or (
+                completion_tokens is not None and limit is not None and completion_tokens >= limit
+            )
+            if budget_exhausted:
+                logger.warning(
+                    f"{facts}; the completion budget was exhausted before any text was "
+                    "produced (often reasoning tokens on thinking models). Raise "
+                    "llm.max_tokens or lower the model's reasoning effort."
+                )
+            else:
+                logger.warning(f"{facts}; the endpoint produced no text for this request.")
         return content
 
     def _build_responses_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
