@@ -12,51 +12,17 @@ def test_evaluator():
     
     print("🧪 Testing evaluator...")
     
-    # Simple test program
-    test_program = '''
-def optimize_attention():
-    return {
-        'tile_size_m': 32,
-        'tile_size_n': 64,
-        'vectorization': 'none',
-        'unroll_factor': 2,
-        'loop_interchange': False,
-        'fusion_strategy': 'none',
-        'use_shared_memory': False,
-        'optimize_for_latency': True,
-        'enable_blocking': False,
-        'enable_recomputation': False,
-        'optimization_strategy': 'alphaevolve_test',
-        'target_speedup': 1.32,
-    }
-'''
-    
     try:
-        # Import the evaluator
         sys.path.insert(0, '.')
-        from evaluator import evaluate_program
-        
-        print("✅ Evaluator imported successfully")
-        
-        # Test evaluation
-        result = evaluate_program(test_program)
-        
-        if 'error' in result:
-            print(f"📊 Evaluation result: error={result['error']:.3f}")
-            if 'speedup' in result:
-                print(f"📊 Speedup: {result['speedup']:.3f}x")
-            if 'mlir_source' in result:
-                print(f"📂 MLIR source: {result['mlir_source']}")
-                
-            if result['error'] < 1000:
-                print("✅ Evaluator works!")
-                return True
-            else:
-                print(f"❌ Evaluator failed: {result}")
-                return False
-        else:
-            print(f"❌ Invalid result format: {result}")
+        from evaluator import evaluate
+        from initial_program import optimize_attention
+
+        result = evaluate(optimize_attention)
+        if "error" in result:
+            print(f"❌ Evaluator failed: {result['error']}")
             return False
+        print(f"📊 Speedup: {result['speedup']:.3f}x")
+        return result["combined_score"] == result["speedup"] > 0
             
     except Exception as e:
         print(f"❌ Evaluator test failed: {e}")

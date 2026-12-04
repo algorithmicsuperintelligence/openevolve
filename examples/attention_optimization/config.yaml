@@ -108,14 +108,11 @@ database:
 # Evaluator configuration
 evaluator:
   timeout: 60
-  cascade_evaluation: true
-  cascade_thresholds: [0.5, 0.75]
+  cascade_evaluation: false
   parallel_evaluations: 4
   use_llm_feedback: false
 
 # Evolution settings
 diff_based_evolution: true
-allow_full_rewrites: false
-
-# Add or modify this in config.yaml
-max_program_length: 55000  # Increase from default 10000
+full_rewrite_probability: 0.0
+max_code_length: 55000
