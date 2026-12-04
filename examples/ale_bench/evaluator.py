@@ -44,6 +44,23 @@ from pathlib import Path
 # Pre-download a problem once before evolving (see README.md).
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+# OpenEvolve's process pool leaves the start method at the platform default
+# (fork on Linux; Python >= 3.11 only sets max_tasks_per_child). A forked
+# worker inherits the controller's already-initialized native thread pools -
+# ale_bench loads its standings tables with polars, whose rust pool survives
+# the fork with dead thread handles, so the worker's first polars
+# LazyFrame.collect() waits forever (observed: every candidate evaluation in
+# a 40-iteration pilot timed out at 600 s while the same evaluation takes
+# ~20 s in a fresh process; the discarded best scored 67982 vs the seed's
+# 50). Spawned workers start clean. This must run before the pool is
+# created, i.e. at evaluator import in the controller process.
+import multiprocessing as _mp
+
+try:
+    _mp.set_start_method("spawn", force=True)
+except RuntimeError:  # already set (e.g. re-import)
+    pass
+
 try:
     import ale_bench
 except ImportError as e:  # pragma: no cover - DX hint for example users
