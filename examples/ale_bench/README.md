@@ -34,6 +34,19 @@ pip install -r requirements.txt
 export GEMINI_API_KEY=...   # or point llm: at any OpenAI-compatible endpoint
 ```
 
+Pre-download the problem data once (about 125 KB for `ahc046`) so that
+evaluations never need the network:
+
+```bash
+python -c "import ale_bench; ale_bench.start('ahc046', num_workers=4)"
+```
+
+The evaluator pins `HF_HUB_OFFLINE=1`: the problem is served from the local
+HuggingFace cache and no evaluation opens a network connection. This is
+deliberate - `huggingface_hub`'s dataset validation requests have no read
+timeout, and a blackholed connection during evaluation hangs the worker
+indefinitely.
+
 ## Running
 
 ```bash

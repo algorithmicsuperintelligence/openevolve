@@ -31,6 +31,17 @@ import os
 import tempfile
 from pathlib import Path
 
+# The problem data is fully cached after the first use of a problem, and the
+# judge runs locally in Docker - evaluation has no legitimate network needs.
+# huggingface_hub's per-call HEAD/validation requests have no read timeout on
+# every path (in particular the hf_xet download machinery used for Xet-backed
+# datasets), so a blackholed connection hangs the evaluation forever; inside
+# OpenEvolve's single-worker pool one such hang wedges every later evaluation
+# (the framework's timeout does not stop the running call, issue #610).
+# Offline mode serves the dataset from the cache and never opens a socket.
+# Pre-download a problem once before evolving (see README.md).
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 try:
     import ale_bench
 except ImportError as e:  # pragma: no cover - DX hint for example users
