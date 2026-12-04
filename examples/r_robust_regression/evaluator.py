@@ -4,12 +4,11 @@ Evaluator for R robust regression example
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import tempfile
-import time
-from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, Tuple
 
 import numpy as np
 
@@ -27,67 +26,161 @@ def _r_string(path: str) -> str:
 
 
 def _r_runner_script(program_path: str, x_path: str, y_path: str) -> str:
-    """Build the R script that loads the candidate and the CSV test data."""
+    """Build the R script that fits robust_regression on training CSV data."""
     return f"""
 # Source the program
 source({_r_string(program_path)})
 
-# Load test data
+# Load training data
 X <- as.matrix(read.csv({_r_string(x_path)}, header=FALSE))
 y <- as.vector(as.matrix(read.csv({_r_string(y_path)}, header=FALSE)))
 
-# Time the execution
+# Time the candidate fit
 start_time <- Sys.time()
-metrics <- main()
+fit <- robust_regression(X, y)
 end_time <- Sys.time()
 exec_time <- as.numeric(end_time - start_time, units="secs")
 
-# Add execution time
-metrics$execution_time <- exec_time
+# Export only fitted coefficients and execution time; evaluator computes metrics on held-out data
+output <- list(
+  coefficients = as.numeric(fit$coefficients),
+  execution_time = exec_time
+)
 
 # Save results
-write(jsonlite::toJSON(metrics, auto_unbox=TRUE), "results.json")
+write(jsonlite::toJSON(output, auto_unbox=TRUE), "results.json")
 """
+
+
+def _failure_result(error: str, artifacts: Dict[str, Any]) -> EvaluationResult:
+    """Return a bounded, finite failure result that never outranks valid runs."""
+    return EvaluationResult(
+        metrics={
+            "combined_score": 0.0,
+            "score": 0.0,
+            "mse": 0.0,
+            "mae": 0.0,
+            "medae": 0.0,
+            "r_squared": 0.0,
+            "outlier_robustness": 0.0,
+            "execution_time": 0.0,
+            "error": error,
+        },
+        artifacts=artifacts,
+    )
+
+
+def _compute_heldout_metrics(
+    raw_output: Any,
+    X_test: np.ndarray,
+    y_test: np.ndarray,
+    true_coeffs: np.ndarray,
+) -> Tuple[Dict[str, float] | None, str | None]:
+    """Validate fitted coefficients from R and evaluate them on clean held-out data."""
+    if not isinstance(raw_output, dict):
+        return None, "Invalid results payload: expected JSON object"
+
+    raw_coeffs = raw_output.get("coefficients")
+    if not isinstance(raw_coeffs, list) or any(isinstance(v, bool) for v in raw_coeffs):
+        return None, "Invalid or missing coefficients"
+
+    try:
+        coeffs = np.asarray(raw_coeffs, dtype=float).ravel()
+    except (TypeError, ValueError):
+        return None, "Non-numeric coefficients"
+
+    expected_len = X_test.shape[1] + 1
+    if coeffs.shape != (expected_len,) or not np.all(np.isfinite(coeffs)):
+        return None, f"Expected {expected_len} finite coefficients, got shape {coeffs.shape}"
+
+    raw_time = raw_output.get("execution_time", 1.0)
+    if isinstance(raw_time, bool):
+        return None, "Invalid execution_time"
+    try:
+        exec_time = float(raw_time)
+    except (TypeError, ValueError):
+        return None, "Non-numeric execution_time"
+    if not math.isfinite(exec_time) or exec_time < 0.0:
+        return None, "Non-finite or negative execution_time"
+
+    y_pred = coeffs[0] + X_test @ coeffs[1:]
+    residuals = y_test - y_pred
+
+    mse = float(np.mean(residuals**2))
+    mae = float(np.mean(np.abs(residuals)))
+    medae = float(np.median(np.abs(residuals)))
+    ss_res = float(np.sum(residuals**2))
+    ss_tot = float(np.sum((y_test - np.mean(y_test)) ** 2))
+    r_squared = float(1.0 - (ss_res / ss_tot)) if ss_tot > 0.0 else 0.0
+    coeff_rmse = float(np.sqrt(np.mean((coeffs - true_coeffs) ** 2)))
+    outlier_robustness = float(1.0 / (1.0 + coeff_rmse))
+
+    metrics = {
+        "mse": mse,
+        "mae": mae,
+        "medae": medae,
+        "r_squared": r_squared,
+        "outlier_robustness": outlier_robustness,
+        "execution_time": exec_time,
+    }
+    if not all(math.isfinite(v) for v in metrics.values()):
+        return None, "Non-finite evaluation metrics"
+    return metrics, None
 
 
 async def evaluate(program_path: str) -> EvaluationResult:
     """
     Evaluate an R program implementing robust regression.
 
-    Tests the program on synthetic data with outliers to measure:
-    - Accuracy (MSE, MAE, R-squared)
-    - Robustness to outliers
+    Fits the candidate on outlier-corrupted training splits and evaluates the
+    recovered coefficients in Python on clean held-out test splits to measure:
+    - Accuracy (MSE, MAE, MedAE, R-squared)
+    - Robustness to outliers (coefficient recovery on corrupted training splits)
     - Computational efficiency
     """
     try:
-        # Generate test datasets with different outlier levels
-        test_cases = [
-            generate_regression_data(n_samples=100, n_features=3, outlier_fraction=0.0, noise=0.1),
-            generate_regression_data(n_samples=100, n_features=3, outlier_fraction=0.1, noise=0.1),
-            generate_regression_data(n_samples=100, n_features=3, outlier_fraction=0.2, noise=0.1),
-            generate_regression_data(n_samples=200, n_features=5, outlier_fraction=0.15, noise=0.2),
+        # Case configs: (n_samples, n_features, outlier_fraction, noise)
+        case_configs = [
+            (100, 3, 0.0, 0.1),
+            (100, 3, 0.1, 0.1),
+            (100, 3, 0.2, 0.1),
+            (200, 5, 0.15, 0.2),
         ]
 
-        total_score = 0
-        total_mse = 0
-        total_mae = 0
-        total_medae = 0
-        total_r_squared = 0
-        total_outlier_robustness = 0
-        total_time = 0
+        total_score = 0.0
+        total_mse = 0.0
+        total_mae = 0.0
+        total_medae = 0.0
+        total_r_squared = 0.0
+        total_outlier_robustness = 0.0
+        total_time = 0.0
 
-        artifacts = {"test_results": []}
+        artifacts: Dict[str, Any] = {"test_results": []}
 
-        for i, (X, y, true_coeffs) in enumerate(test_cases):
-            # Save test data first so the R script can read the CSV paths.
+        for i, (n_samples, n_features, outlier_fraction, noise) in enumerate(case_configs):
+            X_train, y_train, true_coeffs = generate_regression_data(
+                n_samples=n_samples,
+                n_features=n_features,
+                outlier_fraction=outlier_fraction,
+                noise=noise,
+            )
+            X_test, y_test = generate_heldout_data(
+                true_coeffs=true_coeffs,
+                n_samples=n_samples,
+                n_features=n_features,
+                noise=noise,
+                seed=1000 + i,
+            )
+
+            # Save training data first so the R script can read the CSV paths.
             X_file = tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False)
             y_file = tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False)
-            np.savetxt(X_file.name, X, delimiter=",", fmt="%.6f")
-            np.savetxt(y_file.name, y, delimiter=",", fmt="%.6f")
+            np.savetxt(X_file.name, X_train, delimiter=",", fmt="%.6f")
+            np.savetxt(y_file.name, y_train, delimiter=",", fmt="%.6f")
             X_file.close()
             y_file.close()
 
-            # Create a temporary R script that sources the program and runs it
+            # Create a temporary R script that sources the program and fits on training data
             with tempfile.NamedTemporaryFile(mode="w", suffix=".r", delete=False) as f:
                 f.write(_r_runner_script(program_path, X_file.name, y_file.name))
                 test_script = f.name
@@ -116,35 +209,39 @@ async def evaluate(program_path: str) -> EvaluationResult:
                     )
                     continue
 
-                with open(results_path, "r") as f:
-                    metrics = json.load(f)
+                with open(results_path, "r", encoding="utf-8") as f:
+                    raw_output = json.load(f)
+
+                metrics, err = _compute_heldout_metrics(raw_output, X_test, y_test, true_coeffs)
+                if err is not None or metrics is None:
+                    artifacts["test_results"].append({"test_case": i, "error": err})
+                    continue
 
                 # Calculate case score (emphasize robustness for cases with outliers)
-                outlier_fraction = [0.0, 0.1, 0.2, 0.15][i]
                 if outlier_fraction > 0:
                     # For cases with outliers, prioritize robust metrics
                     case_score = (
-                        0.2 * (1 - min(metrics.get("mse", 1), 1))
-                        + 0.3 * (1 - min(metrics.get("medae", 1), 1))
-                        + 0.4 * metrics.get("outlier_robustness", 0)
-                        + 0.1 * max(0, metrics.get("r_squared", 0))
+                        0.2 * (1 - min(metrics["mse"], 1))
+                        + 0.3 * (1 - min(metrics["medae"], 1))
+                        + 0.4 * metrics["outlier_robustness"]
+                        + 0.1 * max(0.0, min(1.0, metrics["r_squared"]))
                     )
                 else:
                     # For clean data, prioritize accuracy
                     case_score = (
-                        0.4 * (1 - min(metrics.get("mse", 1), 1))
-                        + 0.3 * (1 - min(metrics.get("mae", 1), 1))
-                        + 0.2 * max(0, metrics.get("r_squared", 0))
-                        + 0.1 * metrics.get("outlier_robustness", 0)
+                        0.4 * (1 - min(metrics["mse"], 1))
+                        + 0.3 * (1 - min(metrics["mae"], 1))
+                        + 0.2 * max(0.0, min(1.0, metrics["r_squared"]))
+                        + 0.1 * metrics["outlier_robustness"]
                     )
 
                 total_score += case_score
-                total_mse += metrics.get("mse", 1)
-                total_mae += metrics.get("mae", 1)
-                total_medae += metrics.get("medae", 1)
-                total_r_squared += max(0, metrics.get("r_squared", 0))
-                total_outlier_robustness += metrics.get("outlier_robustness", 0)
-                total_time += metrics.get("execution_time", 1)
+                total_mse += metrics["mse"]
+                total_mae += metrics["mae"]
+                total_medae += metrics["medae"]
+                total_r_squared += max(0.0, metrics["r_squared"])
+                total_outlier_robustness += metrics["outlier_robustness"]
+                total_time += metrics["execution_time"]
 
                 artifacts["test_results"].append(
                     {
@@ -164,24 +261,14 @@ async def evaluate(program_path: str) -> EvaluationResult:
                 os.unlink(test_script)
                 os.unlink(X_file.name)
                 os.unlink(y_file.name)
-                if os.path.exists(os.path.join(os.path.dirname(test_script), "results.json")):
-                    os.unlink(os.path.join(os.path.dirname(test_script), "results.json"))
+                results_json = os.path.join(os.path.dirname(test_script), "results.json")
+                if os.path.exists(results_json):
+                    os.unlink(results_json)
 
         # Calculate average metrics
         n_successful = len([r for r in artifacts["test_results"] if "error" not in r])
         if n_successful == 0:
-            return EvaluationResult(
-                metrics={
-                    "score": 0.0,
-                    "mse": float("inf"),
-                    "mae": float("inf"),
-                    "medae": float("inf"),
-                    "r_squared": 0.0,
-                    "outlier_robustness": 0.0,
-                    "execution_time": float("inf"),
-                },
-                artifacts=artifacts,
-            )
+            return _failure_result("All test cases failed", artifacts)
 
         avg_score = total_score / n_successful
         avg_mse = total_mse / n_successful
@@ -192,11 +279,12 @@ async def evaluate(program_path: str) -> EvaluationResult:
         avg_time = total_time / n_successful
 
         # Add efficiency bonus for faster execution
-        efficiency_bonus = max(0, 1 - avg_time) * 0.1
-        final_score = min(1.0, avg_score + efficiency_bonus)
+        efficiency_bonus = max(0.0, 1.0 - avg_time) * 0.1
+        final_score = min(1.0, max(0.0, avg_score + efficiency_bonus))
 
         return EvaluationResult(
             metrics={
+                "combined_score": final_score,
                 "score": final_score,
                 "mse": avg_mse,
                 "mae": avg_mae,
@@ -209,18 +297,21 @@ async def evaluate(program_path: str) -> EvaluationResult:
         )
 
     except Exception as e:
-        return EvaluationResult(
-            metrics={
-                "score": 0.0,
-                "mse": float("inf"),
-                "mae": float("inf"),
-                "medae": float("inf"),
-                "r_squared": 0.0,
-                "outlier_robustness": 0.0,
-                "execution_time": float("inf"),
-            },
-            artifacts={"error": str(e), "type": "evaluation_error"},
-        )
+        return _failure_result(str(e), {"error": str(e), "type": "evaluation_error"})
+
+
+def generate_heldout_data(
+    true_coeffs: np.ndarray,
+    n_samples: int = 100,
+    n_features: int = 3,
+    noise: float = 0.1,
+    seed: int = 1000,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Generate clean held-out test data for the given true coefficients."""
+    rng = np.random.default_rng(seed)
+    X_test = rng.standard_normal((n_samples, n_features))
+    y_test = true_coeffs[0] + X_test @ true_coeffs[1:] + noise * rng.standard_normal(n_samples)
+    return X_test, y_test
 
 
 def generate_regression_data(n_samples=100, n_features=3, outlier_fraction=0.1, noise=0.1):
