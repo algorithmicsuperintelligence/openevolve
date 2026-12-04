@@ -29,6 +29,8 @@ the program text is submitted as-is.
 
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 
 # The problem data is fully cached after the first use of a problem, and the
@@ -126,6 +128,41 @@ def _session_file(problem_id):
     return d / "session.json"
 
 
+# Hard cap for one session evaluation, in a fresh thread without an event
+# loop. Healthy evaluations measure 20-60 s (50 public cases, 4 judge
+# containers), so 300 s is >5x the observed worst case and still below the
+# framework's evaluator timeout, so a wedged evaluation surfaces here first
+# and the worker stays usable for the next one.
+SESSION_HARD_TIMEOUT = float(os.environ.get("ALE_SESSION_TIMEOUT", "300"))
+
+
+def _session_eval(program_path, problem_id, num_workers):
+    """Run one ALE-Bench evaluation; call with no running event loop on the
+    calling thread.
+
+    OpenEvolve's process-pool workers evaluate inside a running event loop,
+    and the libraries under ale_bench (huggingface_hub with hf_xet, the
+    docker client) contain loop-aware sync wrappers that block forever when
+    they detect a loop that is already busy with the calling code - observed
+    as every candidate evaluation hanging until the framework timeout while
+    the same call completes in ~20 s from a plain thread. A plain thread has
+    no ambient loop, which is exactly the environment those libraries are
+    tested in.
+    """
+    session_path = _session_file(problem_id)
+    if session_path.exists():
+        session = ale_bench.restart(session_saved_file=str(session_path), num_workers=num_workers)
+    else:
+        session = ale_bench.start(problem_id=problem_id, num_workers=num_workers)
+    if session is None:
+        raise RuntimeError("ale_bench returned no session")
+
+    code = Path(program_path).read_text()
+    result = session.public_eval(code=code, code_language="cpp23")
+    session.save(str(session_path))
+    return result
+
+
 def _feedback(result):
     """Pick the most informative case: the first non-ACCEPTED one, else the first."""
     cases = result.case_results or []
@@ -158,19 +195,20 @@ def evaluate(program_path, problem_id=None, num_workers=None):
     artifacts.update(_problem_context(problem_id))
 
     try:
-        session_path = _session_file(problem_id)
-        if session_path.exists():
-            session = ale_bench.restart(
-                session_saved_file=str(session_path), num_workers=num_workers
-            )
-        else:
-            session = ale_bench.start(problem_id=problem_id, num_workers=num_workers)
-        if session is None:
-            raise RuntimeError("ale_bench returned no session")
-
-        code = Path(program_path).read_text()
-        result = session.public_eval(code=code, code_language="cpp23")
-        session.save(str(session_path))
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            # deliberately not a `with` block: exiting it would join the
+            # worker thread, and a wedged evaluation must not block here
+            future = pool.submit(_session_eval, program_path, problem_id, num_workers)
+            result = future.result(timeout=SESSION_HARD_TIMEOUT)
+        finally:
+            pool.shutdown(wait=False)
+    except FutureTimeoutError:
+        # the underlying thread stays wedged (it cannot be killed in Python,
+        # mirroring upstream issue #610 for the framework timeout) but each
+        # evaluation gets a fresh thread, so the worker keeps evaluating
+        artifacts["error"] = f"session evaluation exceeded {SESSION_HARD_TIMEOUT:.0f}s"
+        return EvaluationResult(metrics=metrics, artifacts=artifacts)
     except Exception as e:  # docker/HF/session failures must not kill the run
         artifacts["error"] = f"{type(e).__name__}: {e}"[:FEEDBACK_CAP]
         return EvaluationResult(metrics=metrics, artifacts=artifacts)

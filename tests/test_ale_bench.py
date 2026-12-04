@@ -124,6 +124,31 @@ class ALEBenchExampleTests(unittest.TestCase):
         kwargs.setdefault("problem_id", f"t{self.id().rsplit('.', 1)[-1]}")
         return self.evaluator.evaluate(SEED_PATH, **kwargs)
 
+    def test_wedged_session_hits_hard_timeout(self):
+        # a hung session must surface as error metrics within the evaluator's
+        # own deadline (below the framework's timeout) so the worker keeps
+        # evaluating; the framework timeout cannot stop the running call
+        # (upstream issue #610), but a fresh thread per evaluation bounds it
+        import time
+
+        orig_timeout = self.evaluator.SESSION_HARD_TIMEOUT
+        orig_eval = FakeSession.public_eval
+
+        def slow_eval(self, code, code_language):
+            time.sleep(2)
+            return orig_eval(self, code, code_language)
+
+        FakeSession.public_eval = slow_eval
+        self.evaluator.SESSION_HARD_TIMEOUT = 0.2
+        try:
+            r = self.evaluate(FakeResult([FakeCase()]))
+        finally:
+            self.evaluator.SESSION_HARD_TIMEOUT = orig_timeout
+            FakeSession.public_eval = orig_eval
+        self.assertEqual(r.metrics["combined_score"], 0.0)
+        self.assertEqual(r.metrics["valid"], 0.0)
+        self.assertIn("exceeded", r.artifacts["error"])
+
     def test_accepted_solution_scores_sum(self):
         result = FakeResult([FakeCase(absolute_score=100), FakeCase(absolute_score=150)])
         r = self.evaluate(result)

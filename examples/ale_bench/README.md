@@ -47,6 +47,15 @@ deliberate - `huggingface_hub`'s dataset validation requests have no read
 timeout, and a blackholed connection during evaluation hangs the worker
 indefinitely.
 
+All ALE-Bench session work also runs in a fresh thread with no ambient event
+loop and a hard 300 s deadline (`ALE_SESSION_TIMEOUT`). OpenEvolve's
+process-pool workers evaluate inside a running event loop, and the libraries
+under `ale_bench` can block forever when they detect that loop; isolating the
+session in a plain thread matches the environment those libraries are tested
+in, and the deadline keeps one wedged evaluation from consuming the
+framework's entire evaluator budget (the framework timeout cannot stop a
+running evaluation - upstream issue #610).
+
 ## Running
 
 ```bash
