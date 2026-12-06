@@ -387,6 +387,7 @@ def _run_iteration(
             current_program=parent.code,
             parent_program=parent.code,
             program_metrics=parent.metrics,
+            lineage_parent_metrics=parent.metadata.get("parent_metrics"),
             previous_programs=[p.to_dict() for p in best_programs_only],
             top_programs=[p.to_dict() for p in programs_for_prompt],
             inspirations=[p.to_dict() for p in inspirations],

@@ -172,6 +172,18 @@ class TestWorkerUsesChosenMode(unittest.TestCase):
     def _prompted_diff_based(self):
         return self.sampler.build_prompt.call_args.kwargs["diff_based_evolution"]
 
+    def test_both_modes_pass_the_selected_programs_recorded_parent_metrics(self):
+        parent_metrics = {"combined_score": 0.95}
+        self.snapshot["programs"]["parent"]["metadata"]["parent_metrics"] = parent_metrics
+        for probability, response in ((0.0, DIFF_RESPONSE), (1.0, REWRITE_RESPONSE)):
+            with self.subTest(full_rewrite_probability=probability):
+                result = self._run(_config(full_rewrite_probability=probability), response)
+                self.assertIsNone(result.error)
+                self.assertEqual(
+                    self.sampler.build_prompt.call_args.kwargs["lineage_parent_metrics"],
+                    parent_metrics,
+                )
+
     def test_full_rewrite_iteration(self):
         result = self._run(_config(full_rewrite_probability=1.0), REWRITE_RESPONSE)
         self.assertIsNone(result.error)

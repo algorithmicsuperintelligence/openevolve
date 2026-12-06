@@ -260,6 +260,8 @@ async def _run_coevolution(
                 program.artifacts_json = None
                 program.artifact_dir = None
                 program.prompts = None
+                # The saved parent score predates this evaluation against the frozen opponents.
+                program.metadata.pop("parent_metrics", None)
                 program.metadata["coevolution_context"] = context_id
                 engine.database.add(program, target_island=program.metadata.get("island", 0))
                 artifacts = engine.evaluator.get_pending_artifacts(program.id)
