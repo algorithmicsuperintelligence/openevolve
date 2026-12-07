@@ -12,49 +12,92 @@ asks contributors not to persist it). What this harness adds:
 
 - **Problem selection per run** via `evaluator_args` (or `ALE_PROBLEM` /
   `ALE_WORKERS`), instead of a hardcoded problem.
-- **Session state outside the repo**: sessions are stored under
-  `$ALE_SESSION_DIR/<problem_id>/session.json` (default: system temp dir) and
-  reused across evaluations, so downloaded problem data and containers are
-  shared and the example directory stays clean.
-- **A real metrics contract**: fitness is the judge's overall absolute score
-  (compilation/internal errors score 0), `valid` marks fully ACCEPTED
-  submissions, and execution time / memory ceilings are reported as metrics.
-- **Judge feedback as the evolution channel**: the worst case's verdict,
-  message and stderr are returned as evaluator artifacts, so the next
-  iteration sees *why* its predecessor failed.
+- **Score-direction-aware fitness**: ALE-Bench problems declare
+  `score_type` = `maximize` or `minimize`. The raw judge score is always
+  reported as the `absolute_score` metric. Fitness (`combined_score`) is
+  the raw score for `maximize` problems. For `minimize` problems the
+  judge's overall score *sums* accepted case costs, so a fitness based on
+  the sum alone would reward failing cases; public evaluations carry no
+  relative scores (`public_eval` does not populate them), so fitness ranks
+  accepted-case count first and then lower total accepted cost
+  (`k - min(C, 1e13-1)/1e13`: the cost term stays below 1, so the count
+  always dominates, and unit cost differences remain resolvable at
+  AHC019-scale totals). When relative scores are present (private
+  evaluation), the judge's own ranking is used. Overall compile/internal
+  errors score 0.
+- **A real metrics contract**: `valid` marks fully ACCEPTED submissions;
+  execution time / memory ceilings are reported as metrics.
+- **Judge feedback as the evolution channel**: the first non-ACCEPTED
+  case's verdict, message and stderr are returned as evaluator artifacts
+  (when all cases pass, the first case stands in), so the next iteration
+  sees *why* its predecessor failed.
+- **Problem statement and example I/O as artifacts**, taken from the
+  session's own problem object, so every iteration sees the task
+  definition.
 - EVOLVE-BLOCK markers use `//` comments, so the program text is submitted
   to the judge as-is.
 
 ## Setup
 
 ```bash
-# Python >= 3.11, Docker running, network access to the HuggingFace Hub
-# (problem data downloads on first use of a problem)
-pip install -r requirements.txt
-export GEMINI_API_KEY=...   # or point llm: at any OpenAI-compatible endpoint
+# Python >= 3.11 and Docker running
+pip install -r requirements.txt          # pins the tested ale-bench commit
+
+# Build the judge images (the build script resolves ./dockerfiles from its
+# own directory, so run it from inside the ALE-Bench checkout - the SAME
+# pinned revision requirements.txt installs, so a clean install uses the
+# tested pair; it pulls prebuilt base images and tags them
+# ale-bench:<language>-<version>)
+git clone https://github.com/SakanaAI/ALE-Bench.git
+(cd ALE-Bench && git checkout 8ba16e6baf743aa8736516c45d1c52afdbd4de99 && \
+ bash scripts/docker_build_all.sh "$(id -u)" "$(id -g)")
+
+# The committed config targets Google AI Studio's OpenAI-compatible
+# endpoint; a Google AI Studio key works as the standard OpenAI key:
+export OPENAI_API_KEY=...
+# (or point llm: at any OpenAI-compatible endpoint in config.yaml)
+
+# Pre-download the problem data once (about 125 KB for ahc046) so
+# evaluations never need the network
+python -c "import ale_bench; s = ale_bench.start('ahc046', num_workers=4); s.close()"
 ```
 
-Pre-download the problem data once (about 125 KB for `ahc046`) so that
-evaluations never need the network:
-
-```bash
-python -c "import ale_bench; ale_bench.start('ahc046', num_workers=4)"
-```
-
-The evaluator pins `HF_HUB_OFFLINE=1`: the problem is served from the local
-HuggingFace cache and no evaluation opens a network connection. This is
+The evaluator pins `HF_HUB_OFFLINE=1` (unless the operator sets it to `0`):
+after the one-time pre-download, the problem is served from the local
+HuggingFace cache and no evaluation opens a Hub connection. This is
 deliberate - `huggingface_hub`'s dataset validation requests have no read
-timeout, and a blackholed connection during evaluation hangs the worker
-indefinitely.
+timeout, and a blackholed connection during evaluation hangs forever.
 
-All ALE-Bench session work also runs in a fresh thread with no ambient event
-loop and a hard 300 s deadline (`ALE_SESSION_TIMEOUT`). OpenEvolve's
-process-pool workers evaluate inside a running event loop, and the libraries
-under `ale_bench` can block forever when they detect that loop; isolating the
-session in a plain thread matches the environment those libraries are tested
-in, and the deadline keeps one wedged evaluation from consuming the
-framework's entire evaluator budget (the framework timeout cannot stop a
-running evaluation - upstream issue #610).
+## How an evaluation runs
+
+Each candidate is judged in a **fresh session inside a child interpreter**
+(one `ale_bench.start` + `public_eval` + `close` per evaluation):
+
+- No state leaks between candidates or between runs. Each evaluation gets a
+  parent-owned scratch directory (passed to the child as `TMPDIR`, where
+  ale_bench extracts its tools and dataset scratch); the parent removes it
+  on every path, including a hard kill, and `session.close()` runs in a
+  `finally` on every path where the child is alive to run it.
+- The hard deadline (`ALE_SESSION_TIMEOUT`, default 300 s - >5x the
+  measured healthy worst case of 20-60 s for 50 public cases, and below the
+  framework's evaluator timeout) terminates the child in two stages:
+  SIGTERM first, which lets the child unwind through `session.close()` so
+  judge containers and extracted tool directories are removed, then SIGKILL
+  after a 10 s grace period if the child ignores it. On the terminated path
+  the parent also removes the evaluation's scratch directory and
+  force-removes any Docker containers whose mounts live under it (the judge
+  bind-mounts its tools from there, so this targets exactly that
+  evaluation's containers and leaves unrelated ones alone; best-effort - if
+  the Docker daemon is unreachable nothing fails, and manual `docker ps` /
+  `docker rm` remains the fallback). A wedged evaluation actually stops
+  instead of lingering in an abandoned thread, and the worker stays usable
+  for the next one. (The framework timeout cannot stop a running call -
+  upstream issue #610.)
+- The committed config sets `max_tasks_per_child: 1`, which makes
+  OpenEvolve's process pool use spawn workers: forked workers inherit
+  already-initialized native thread pools from the controller, and
+  ale_bench's polars runtime wedges on first use in such a worker (observed
+  as every candidate evaluation timing out at 600 s until this was fixed).
 
 ## Running
 
@@ -82,6 +125,19 @@ scores come from the judge, never from the candidate.
 
 ## Results
 
-_Pilot against `ahc046` (the problem used in the ALE-Bench author's demo):
-to be filled in by the contributor run - the harness is the contribution,
-and the numbers will be reported in whichever direction they went._
+A 40-iteration pilot against `ahc046` (the problem used in the ALE-Bench
+author's demo), self-hosted GLM-5.3 + DeepSeek-V4.1-Flash behind an
+OpenAI-compatible endpoint, evolved the empty seed to a best absolute score
+of **70,893 on the 50 public cases** (the seed scores 50), with all cases
+ACCEPTED and zero evaluation failures. The best program is a 309-line
+breadth-first search over (position x block-toggle) states with chrono
+budgeting. 10 of 40 iterations produced an accepted candidate; the other
+iterations failed at generation time (15 null-content LLM responses - see
+PR #657 - and 15 no-valid-diff responses), not at evaluation.
+
+That result was measured with the harness's earlier shared-session variant.
+The shipped evaluator judges each candidate in a fresh session; the seed's
+score of 50 was re-verified under it (33.7 s, all 50 cases ACCEPTED). The
+pilot's best score is not automatically reproducible under any harness:
+the winning program budgets its search by wall clock, so fixed seeds do not
+guarantee identical output or score.

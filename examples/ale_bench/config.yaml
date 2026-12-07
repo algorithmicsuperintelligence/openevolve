@@ -1,11 +1,20 @@
 # OpenEvolve configuration for the ALE-Bench example (issue #78).
-# Fitness is the ALE-Bench absolute score (judge-computed, per-case, inside
-# ALE-Bench's own Docker judge containers); compilation/internal errors
-# score 0. Problem selection: evaluator_args below, or ALE_PROBLEM/ALE_WORKERS.
+# Fitness honors the problem's score direction (judge-computed, per-case,
+# inside ALE-Bench's own Docker judge containers): maximize problems use the
+# raw absolute score; minimize problems rank accepted-case count first, then
+# lower total accepted cost (public evaluations carry no relative scores,
+# and the judge sums only accepted costs - a sum-based fitness would reward
+# failing cases). Failures score 0.
+# Problem selection: evaluator_args below, or ALE_PROBLEM/ALE_WORKERS.
 max_iterations: 40
 checkpoint_interval: 5
 checkpoint_on_improvement: true
 random_seed: 42
+# Fresh worker per evaluation: max_tasks_per_child makes the process pool
+# use spawn workers (forked workers inherit broken native thread pools from
+# the controller - ale_bench's polars runtime wedges on first use - and
+# bounds any per-evaluation memory growth).
+max_tasks_per_child: 1
 
 llm:
   primary_model: "gemini-2.5-flash-lite"
@@ -13,6 +22,8 @@ llm:
   secondary_model: "gemini-2.5-flash"
   secondary_model_weight: 0.2
   api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  # the OpenAI-compatible client reads the key from OPENAI_API_KEY (a
+  # Google AI Studio key works with the api_base above)
   temperature: 0.7
   max_tokens: 16000
   timeout: 120
@@ -25,8 +36,11 @@ prompt:
     current program: the verdict of its worst case and its stderr.
 
     Scoring: the judge compiles your C++23 program, runs it on generated
-    test cases inside containers, and reports an absolute score. Higher is
-    better; compilation errors, runtime errors, time-limit or memory-limit
+    test cases inside containers, and reports an absolute score per case.
+    The direction depends on the problem - the score_type artifact says
+    which: for maximize problems higher is better; for minimize problems
+    lower cost is better, and accepted cases count while failed ones do
+    not. Compilation errors, runtime errors, time-limit or memory-limit
     violations score zero on those cases. The time limit is typically 2
     seconds per case and the memory limit 1024 MB.
 
