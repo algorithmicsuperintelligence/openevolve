@@ -132,8 +132,14 @@ def get_integration_config(port: int = DEFAULT_PORT) -> Config:
     # Disable cascade evaluation to avoid warnings in simple test evaluators
     config.evaluator.cascade_evaluation = False
 
-    # Set long timeout with no retries for integration tests
-    config.llm.retries = 0  # No retries to fail fast
+    # Retry a couple of times. dhara-250m sampling on CPU occasionally yields
+    # NaN/inf token probabilities, which optillm reports as HTTP 500 ("probability
+    # tensor contains either inf, nan or element < 0"). With no retries, a few
+    # such calls in a row leave a short run with zero candidates and the test
+    # fails with EvolutionFailedError. These errors come back in ~1s, so retrying
+    # costs little; real timeouts are still bounded by the per-attempt timeout.
+    config.llm.retries = 2
+    config.llm.retry_delay = 1
     config.llm.timeout = 120  # Long timeout to allow model to respond
 
     # Bound generation length. dhara-250m served via optillm does not stop at the
@@ -162,7 +168,8 @@ def get_integration_config(port: int = DEFAULT_PORT) -> Config:
             weight=1.0,
             max_tokens=256,  # Bound generation length (see note above)
             timeout=120,  # Long timeout
-            retries=0,  # No retries
+            retries=2,  # Absorb transient optillm 500s (see note above)
+            retry_delay=1,
         )
     ]
 
