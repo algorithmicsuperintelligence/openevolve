@@ -5,7 +5,8 @@ Evaluates an evolved C++ solution against a Frontier-CS problem directory
 g++, run on a deterministic subset of the problem's test cases under the
 problem's official limits, approximated locally (integer CPU seconds and a
 per-process address-space cap set via ``ulimit``, plus a wall-clock kill
-switch), and scored by the problem's checker. Checkers are testlib-style: a
+switch; macOS cannot cap address space, so there only CPU time and wall
+clock are enforced), and scored by the problem's checker. Checkers are testlib-style: a
 partial-credit verdict prints ``points <x>`` and exits 7 (partial credit is
 continuous in [0, 1]); an ``_ok`` verdict prints ``ok`` and exits 0 (full
 score). The evaluator parses the verdict itself and never trusts anything
@@ -39,6 +40,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 
 try:
@@ -51,6 +53,10 @@ from openevolve.evaluation_result import EvaluationResult
 DEFAULT_NUM_CASES = 12
 COMPILE_TIMEOUT_S = 180
 CASE_SLACK_S = 2.0  # wall-clock grace on top of the problem's CPU time limit
+# macOS rejects ``ulimit -v`` (RLIMIT_AS) outright, so asking for it there
+# would fail every case. Skip the address-space cap on macOS only; elsewhere
+# a rejected cap still prevents the run (see _run_case).
+ADDRESS_SPACE_CAP_SUPPORTED = sys.platform != "darwin"
 
 
 def _resolve(evaluator_kwargs):
@@ -138,13 +144,14 @@ def _run_case(binary, checker, in_path, ans_path, limit_s, mem_mb, workdir):
     timed_out = False
 
     # ulimit -t is integer CPU seconds; round up so a 2.5 s limit does not
-    # reject a 2.4 s run. ulimit -v is KB of address space, per process.
+    # reject a 2.4 s run. ulimit -v is KB of address space, per process; it
+    # is not set on macOS, which does not support it.
     # The settings are chained with && so a rejected limit (e.g. an inherited
     # lower hard limit) prevents the run entirely instead of silently
     # executing the candidate without that cap.
     cpu_s = max(1, int(math.ceil(limit_s)))
     launcher = "ulimit -t %d" % cpu_s
-    if mem_mb:
+    if mem_mb and ADDRESS_SPACE_CAP_SUPPORTED:
         launcher += " && ulimit -v %d" % int(mem_mb * 1024)
     launcher += ' && exec "$0"'
 

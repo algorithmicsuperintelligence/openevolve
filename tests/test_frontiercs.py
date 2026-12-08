@@ -13,6 +13,7 @@ problem statement is exported as an artifact for the prompt.
 import importlib.util
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -247,6 +248,9 @@ class FrontierCSExampleTests(unittest.TestCase):
         self.assertEqual(result.metrics["combined_score"], 0.0)
         self.assertEqual(result.metrics["valid"], 0.0)
 
+    @unittest.skipIf(
+        sys.platform == "darwin", "macOS has no address-space cap to reject (RLIMIT_AS)"
+    )
     def test_rejected_limit_prevents_the_run(self):
         # The launcher chains its ulimit settings with && so a rejected
         # limit must prevent the candidate from running at all, rather than

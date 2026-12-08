@@ -6,7 +6,8 @@ unsolved, verifiable computer-science problems. The candidate solution is
 compiled with `g++`, run on a deterministic subset of the problem's test
 cases under the problem's official limits, approximated locally (integer
 CPU seconds and a per-process address-space cap via `ulimit`, plus a
-wall-clock kill switch), and scored by the problem's testlib-style checker,
+wall-clock kill switch; on macOS, which cannot cap address space, only the
+CPU and wall-clock limits apply), and scored by the problem's testlib-style checker,
 which awards **continuous partial credit** (`points` in `[0, 1]`) per case.
 Fitness is the mean over the evaluated cases; `min_points` (worst case) is
 exposed as a MAP-Elites feature so the archive tracks robust solutions, not
@@ -33,6 +34,10 @@ git clone https://github.com/FrontierCS/Frontier-CS.git   # MIT-licensed
 export FCS_ROOT=/path/to/Frontier-CS                      # for testlib.h
 export FCS_PROBLEM_DIR=$FCS_ROOT/algorithmic/problems/0   # problem to evolve
 ```
+
+Candidates and checkers use `<bits/stdc++.h>`, so `g++` must be GNU g++. On
+macOS, where `g++` is Apple clang, install GCC (`brew install gcc`) and put
+its `g++-NN` first on `PATH` as `g++`.
 
 The evaluator locates `testlib.h` via `$FCS_ROOT/algorithmic/judge/include`
 (or auto-detects it next to the problem directory). Instead of the
