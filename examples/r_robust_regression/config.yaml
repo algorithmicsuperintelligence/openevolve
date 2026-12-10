@@ -22,9 +22,15 @@ prompt:
   # Custom system message for R statistical programming
   system_message: |
     You are an expert statistician and R programmer specializing in robust regression methods.
-    Focus on improving the algorithm's ability to handle outliers while maintaining accuracy.
-    Consider techniques like Huber regression, RANSAC, M-estimators, and other robust methods.
-    Ensure the R code is efficient and follows best practices.
+    The evaluator calls robust_regression(X, y) with an outlier-contaminated TRAINING split.
+    Your fit is scored on a clean held-out data split and on how close your
+    coefficients are to the true ones - both computed in Python, outside your
+    code. The returned predictions and residuals are ignored: only the
+    coefficients (intercept first, then one per column of X) count, so fitting
+    or echoing the training targets gains nothing. Improve resistance to
+    training outliers using techniques like Huber regression, RANSAC,
+    M-estimators, and other robust methods. Ensure the R code is efficient
+    and follows best practices.
   num_top_programs: 3
   num_diverse_programs: 2
   
@@ -46,12 +52,13 @@ database:
 
 # Evaluator configuration
 evaluator:
-  timeout: 30  # R scripts can be slow
+  # Above the evaluator's own budget (4 cases x 30s per-case timeout,
+  # 120s suite deadline) plus overhead: if the framework times out first
+  # it substitutes a timeout result that lacks the MAP-Elites feature
+  # dimensions.
+  timeout: 150  # R scripts can be slow
   parallel_evaluations: 2  # Limit parallel R processes
   
-  # Use cascade evaluation to quickly filter out broken implementations
-  cascade_evaluation: true
-  cascade_thresholds:
-    - 0.3  # Basic correctness
-    - 0.6  # Good performance
-    - 0.8  # Excellent robustness
+  # No evaluate_stage1 is defined in evaluator.py, so cascade evaluation
+  # would only log a warning and fall back to direct evaluation.
+  cascade_evaluation: false
