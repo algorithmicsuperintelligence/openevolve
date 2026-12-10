@@ -50,6 +50,7 @@ the program text is submitted as-is.
 """
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -92,10 +93,15 @@ TERM_GRACE_S = 10.0
 # Minimization fallback ranking (public evaluations carry no relative
 # scores): accepted-case count first, then lower total accepted cost, as
 # k - min(C, BOUND-1)/BOUND. The cost term is strictly below 1, so the
-# count bracket always dominates; unit cost differences are 1/BOUND = 1e-13,
-# ~7x float64 resolution at k=100; totals up to AHC019-scale (1.5e12) fit
-# with headroom, and larger totals clamp (documented degenerate case).
-MINIMIZE_COST_BOUND = 1e13
+# count bracket always dominates. BOUND must exceed the worst plausible
+# total accepted cost: measured ahc019 public-eval totals reach 1.6e13
+# (the run-merging seed's 50-case sum is 16078000000000), so a bound of
+# 1e13 clamped every all-accepted candidate to the same fitness and hid
+# real cost improvements during evolution; 1e15 gives ~60x headroom and
+# typical per-case score granularity (1e6..1e11) resolves to 1e-9..1e-4
+# of fitness, far above float64 resolution at k=50. Totals above the
+# bound still clamp (documented degenerate case).
+MINIMIZE_COST_BOUND = 1e15
 
 # Command prefix that runs this file as the child session process; tests
 # override it to exercise the boundary without the real package.
@@ -364,10 +370,13 @@ def evaluate(program_path, problem_id=None, num_workers=None):
         # fitness comes from the public per-case results: accepted-case
         # count first (the judge's overall score sums only accepted costs,
         # so a sum-based fitness alone would reward failing cases), then
-        # lower total accepted cost, encoded as k - min(C, BOUND-1)/BOUND:
-        # the cost term is strictly below 1 so the count bracket always
-        # dominates, and unit cost differences stay resolvable (see
-        # MINIMIZE_COST_BOUND). When relative scores ARE present (private
+        # lower total accepted cost, encoded as k - min(C, BOUND-1)/BOUND,
+        # floored just above k-1 so count priority survives float64
+        # rounding at the clamp. Per-case cost granularity of 1e6..1e11
+        # moves fitness by 1e-9..1e-4, above float64 spacing at k=50; a
+        # unit cost difference (1e-15) does not resolve, which is the
+        # documented trade (see MINIMIZE_COST_BOUND). When relative scores
+        # ARE present (private
         # evaluation), the judge's own ranking is used directly.
         relative = payload.get("overall_relative_score")
         if relative is not None:
@@ -375,9 +384,14 @@ def evaluate(program_path, problem_id=None, num_workers=None):
         else:
             accepted = [c for c in cases if c["judge_result"] == "ACCEPTED"]
             cost = sum(max(0.0, float(c["absolute_score"])) for c in accepted)
-            metrics["combined_score"] = (
-                len(accepted) - min(cost, MINIMIZE_COST_BOUND - 1.0) / MINIMIZE_COST_BOUND
-            )
+            combined = len(accepted) - min(cost, MINIMIZE_COST_BOUND - 1.0) / MINIMIZE_COST_BOUND
+            if accepted:
+                # Count priority must survive float64 rounding at the clamp:
+                # 50 accepted at clamped cost and 49 accepted at zero cost
+                # both round to exactly 49.0, so pin the fully accepted run
+                # strictly above the next-lower count.
+                combined = max(combined, math.nextafter(float(len(accepted) - 1), math.inf))
+            metrics["combined_score"] = combined
     else:
         metrics["combined_score"] = raw
     metrics["valid"] = 1.0 if overall == "ACCEPTED" else 0.0

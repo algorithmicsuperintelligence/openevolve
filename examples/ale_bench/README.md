@@ -20,9 +20,13 @@ asks contributors not to persist it). What this harness adds:
   the sum alone would reward failing cases; public evaluations carry no
   relative scores (`public_eval` does not populate them), so fitness ranks
   accepted-case count first and then lower total accepted cost
-  (`k - min(C, 1e13-1)/1e13`: the cost term stays below 1, so the count
-  always dominates, and unit cost differences remain resolvable at
-  AHC019-scale totals). When relative scores are present (private
+  (`k - min(C, BOUND-1)/BOUND` with `BOUND = 1e15`, floored just above
+  `k-1` so count priority survives float64 rounding at the clamp: the
+  cost term stays below 1, so the count always dominates, and per-case
+  cost granularity of 1e6..1e11 stays resolvable at the measured
+  AHC019-scale public totals - the pilot's seed summed to 1.6078e13, so
+  the earlier 1e13 bound clamped every all-accepted candidate into a
+  fitness tie). When relative scores are present (private
   evaluation), the judge's own ranking is used. Overall compile/internal
   errors score 0.
 - **A real metrics contract**: `valid` marks fully ACCEPTED submissions;
