@@ -55,6 +55,41 @@ prompt:
 For Gemini embeddings, set `GEMINI_API_KEY`. `GOOGLE_API_KEY` is also supported
 as a fallback. OpenEvolve uses Google's OpenAI-compatible endpoint automatically.
 
+## Compose configuration groups with Hydra
+
+Install the optional integration with `pip install 'openevolve[hydra]'`. A top-level
+`defaults` list in a `.yaml` file selects Hydra composition. For example, put a
+prompt preset in `configs/prompt/short.yaml`:
+
+```yaml
+num_top_programs: 1
+template_dir: templates
+```
+
+Select it from `configs/run.yaml`. Hydra resolves interpolations before OpenEvolve
+loads the settings. Use `${oc.env:NAME}` to read an environment variable in a composed
+config. Relative template and seed paths use the directory containing `run.yaml`.
+
+```yaml
+defaults:
+  - prompt: short
+  - _self_
+max_iterations: 20
+checkpoint_interval: ${max_iterations}
+```
+
+The CLI accepts repeatable Hydra overrides, including config group choices.
+Passing an override also enables Hydra composition for a file without a defaults list.
+
+```bash
+openevolve-run program.py evaluator.py -c configs/run.yaml --config-override max_iterations=50
+```
+
+Python callers can use `load_config("configs/run.yaml", overrides=["max_iterations=50"])`.
+Applications that already initialized Hydra can compose within their own context
+and pass `OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)` to
+`Config.from_dict()`.
+
 ## Command-Line Options
 
 ```bash
