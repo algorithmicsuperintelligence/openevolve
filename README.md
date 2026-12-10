@@ -123,7 +123,7 @@ if __name__ == "__main__":
     print(result.best_code)
 ```
 
-`run_evolution` also takes inline code and an evaluator function. The `__main__` guard is required on macOS and Windows, where multiprocessing uses `spawn`.
+`run_evolution` also takes inline code and an evaluator function. The `__main__` guard is required on macOS and Windows, and - since the evaluation process pool now uses the `spawn` start method everywhere - on Linux as well.
 
 A Docker image is available too:
 

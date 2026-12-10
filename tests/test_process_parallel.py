@@ -21,7 +21,14 @@ def _slow_test_worker(marker_path: str) -> str:
 # Set dummy API key for testing
 os.environ["OPENAI_API_KEY"] = "test"
 
-from openevolve.config import Config, DatabaseConfig, EvaluatorConfig, LLMConfig, PromptConfig
+from openevolve.config import (
+    Config,
+    DatabaseConfig,
+    EvaluatorConfig,
+    LLMConfig,
+    LLMModelConfig,
+    PromptConfig,
+)
 from openevolve.database import Program, ProgramDatabase
 from openevolve import process_parallel as process_parallel_module
 from openevolve.process_parallel import ProcessParallelController, SerializableResult
@@ -376,3 +383,117 @@ def evaluate(program_path):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExecutorStartMethod(unittest.TestCase):
+    """The evaluation pool must not fork on Linux (wedged-worker bug)"""
+
+    def test_executor_kwargs_use_spawn_on_linux(self):
+        import sys
+
+        from openevolve.process_parallel import _executor_kwargs
+
+        kwargs = _executor_kwargs(4, None)
+        self.assertEqual(kwargs["max_workers"], 4)
+        if not sys.platform.startswith("linux"):
+            self.skipTest("fork-vs-spawn default is a Linux concern")
+        self.assertEqual(kwargs["mp_context"].get_start_method(), "spawn")
+        # the kwargs are accepted by a real executor and it runs a task
+        # in a different process
+        pool_kwargs = dict(kwargs)
+        pool_kwargs.update(initializer=None, initargs=())
+        with ProcessPoolExecutor(**pool_kwargs) as executor:
+            worker_pid = executor.submit(os.getpid).result()
+        self.assertNotEqual(worker_pid, os.getpid())
+
+    def test_executor_kwargs_pass_through_max_tasks_per_child(self):
+        import sys
+
+        from openevolve.process_parallel import _executor_kwargs
+
+        kwargs = _executor_kwargs(2, 7)
+        if sys.version_info >= (3, 11):
+            self.assertEqual(kwargs["max_tasks_per_child"], 7)
+        else:
+            self.assertNotIn("max_tasks_per_child", kwargs)
+
+
+def _probe_worker_factory_result():
+    """Call the custom model factory that traveled to this worker."""
+    from openevolve import process_parallel as pp
+
+    factory = pp._worker_config.llm.models[0].init_client
+    assert factory is not None
+    return factory(None)
+
+
+def _probe_worker_log(message: str) -> str:
+    import logging
+
+    logging.getLogger("openevolve.test_probe").info(message)
+    return "logged"
+
+
+class TestSpawnWorkerCompatibility(unittest.TestCase):
+    """Workers started via spawn must accept everything fork accepted"""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.eval_file = os.path.join(self.test_dir, "evaluator.py")
+        with open(self.eval_file, "w") as f:
+            f.write("def evaluate(program_path):\n    return {'score': 0.5}\n")
+
+    def tearDown(self):
+        import shutil
+
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def _start_controller(self, log_file=None, run_id=None):
+        """Start a REAL controller so the test exercises the production
+        path: start() -> _serialize_config -> cloudpickle initargs ->
+        _worker_init."""
+        config = Config()
+        config.evaluator.parallel_evaluations = 1
+        config.evaluator.timeout = 10
+        config.llm.models = [LLMModelConfig(name="custom", init_client=lambda c: "SENTINEL")]
+        config.logger_prefix = "expA"
+        database = ProgramDatabase(config.database)
+        controller = ProcessParallelController(
+            config, self.eval_file, database, log_file=log_file, run_id=run_id
+        )
+        controller.start()
+        self.addCleanup(controller.stop)
+        return controller
+
+    def test_controller_start_passes_factory_to_spawn_worker(self):
+        # spawn pickles initargs with the standard pickle, which cannot
+        # carry the init_client lambda; the production start() path must
+        # deliver it to the worker intact and callable
+        import sys
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("spawn path verified on Linux")
+        controller = self._start_controller()
+        assert controller.executor is not None
+        self.assertEqual(
+            controller.executor.submit(_probe_worker_factory_result).result(), "SENTINEL"
+        )
+
+    def test_worker_records_reach_the_run_log_with_prefix(self):
+        # a spawned worker starts with a bare logging tree; worker records
+        # must still reach the owning run's log file, rendered with the
+        # same logger_prefix the controller applies (issue #290)
+        import sys
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("spawn routing verified on Linux")
+        log_file = os.path.join(self.test_dir, "run.log")
+        controller = self._start_controller(log_file=log_file, run_id="run123")
+        assert controller.executor is not None
+        self.assertEqual(
+            controller.executor.submit(_probe_worker_log, "worker-hello").result(), "logged"
+        )
+        with open(log_file) as f:
+            content = f.read()
+        self.assertIn("worker-hello", content)
+        self.assertIn("expA.openevolve.test_probe", content)

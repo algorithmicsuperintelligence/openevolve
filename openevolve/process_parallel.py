@@ -119,13 +119,34 @@ def _prompt_template_key(evolution_mode: Optional[str]) -> str:
     return "full_rewrite_user" if evolution_mode == EVOLUTION_MODE_FULL_REWRITE else "diff_user"
 
 
-def _worker_init(config_dict: dict, evaluation_file: str, parent_env: dict = None) -> None:
-    """Initialize worker process with necessary components"""
+def _worker_init(
+    config_dict: dict,
+    evaluation_file: str,
+    parent_env: dict = None,
+    log_file: Optional[str] = None,
+    run_id: Optional[str] = None,
+) -> None:
+    """Initialize worker process with necessary components
+
+    ``config_dict`` may arrive cloudpickle-serialized (bytes): the spawn
+    start method pickles ``initargs`` with the standard pickle, which
+    cannot carry custom model factories (e.g. ``init_client`` lambdas)
+    that the config legitimately contains.
+    """
     import os
 
     # Set environment from parent process
     if parent_env:
         os.environ.update(parent_env)
+
+    if isinstance(config_dict, (bytes, bytearray)):
+        # Trusted channel: the blob is produced by this same package in the
+        # controller process (see start()) and travels via ProcessPoolExecutor
+        # initargs - the same trust boundary as the executor's own pickling,
+        # which already transports user-supplied config callables by design.
+        import cloudpickle
+
+        config_dict = cloudpickle.loads(config_dict)
 
     global _worker_config
     global _worker_evaluation_file
@@ -187,6 +208,51 @@ def _worker_init(config_dict: dict, evaluation_file: str, parent_env: dict = Non
     _worker_prompt_sampler = None
     _worker_embedding_client = None
     _worker_novelty_llm = None
+
+    # A spawned worker starts with a bare logging tree (a forked one
+    # inherited the controller's handlers); route worker records to the
+    # owning run's log file so evaluator diagnostics are not lost. The
+    # handlers mirror the controller's setup (issue #290 prefix included)
+    # so both processes render records the same way.
+    if log_file:
+        import logging as _logging
+
+        from openevolve.utils.logging_utils import (
+            LoggerPrefixFilter,
+            RunIsolationFilter,
+            set_current_run_id,
+        )
+
+        if run_id:
+            set_current_run_id(run_id)
+        prefix_filter = None
+        if config_dict.get("logger_prefix"):
+            prefix_filter = LoggerPrefixFilter(config_dict["logger_prefix"])
+        pkg_logger = _logging.getLogger("openevolve")
+        pkg_logger.propagate = False
+        pkg_logger.setLevel(
+            getattr(_logging, str(config_dict.get("log_level", "INFO")).upper(), _logging.INFO)
+        )
+        file_handler = _logging.FileHandler(log_file)
+        file_handler.setFormatter(
+            _logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+        )
+        if run_id:
+            file_handler.addFilter(RunIsolationFilter(run_id))
+        if prefix_filter is not None:
+            file_handler.addFilter(prefix_filter)
+        pkg_logger.addHandler(file_handler)
+        console_handler = _logging.StreamHandler()
+        console_format = "%(asctime)s - %(levelname)s - %(message)s"
+        if prefix_filter is not None:
+            # Include the (prefixed) logger name so console output is
+            # distinguishable across runs as well; default format is unchanged.
+            console_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+            console_handler.addFilter(prefix_filter)
+        console_handler.setFormatter(_logging.Formatter(console_format))
+        if run_id:
+            console_handler.addFilter(RunIsolationFilter(run_id))
+        pkg_logger.addHandler(console_handler)
 
 
 def _lazy_init_worker_components():
@@ -676,6 +742,39 @@ def _is_failed_program_metrics(metrics: Dict[str, Any]) -> bool:
     return is_failed_evaluation(metrics)
 
 
+def _executor_kwargs(num_workers: int, max_tasks_per_child: Optional[int]) -> Dict[str, Any]:
+    """Build the ProcessPoolExecutor kwargs for the evaluation pool.
+
+    On Linux the pool uses the spawn start method. CPython's default there
+    is fork for 3.10 through 3.13 (3.14 changed the default to forkserver),
+    and fork makes each worker inherit the controller's already-imported
+    native thread pools; an evaluator that touches one (polars, some
+    BLAS/threading configurations, tokenizers, ...) blocks forever inside
+    its first call. The evaluation timeout cannot stop the running call
+    (issue #610): the candidate is marked timed out while the blocked call
+    survives in the worker. spawn gives every worker a clean interpreter,
+    matching what macOS and Windows already use. When
+    ``max_tasks_per_child`` is set on Python >= 3.11 it is passed through
+    (CPython then also uses spawn unless a context is supplied).
+    """
+    import sys
+
+    kwargs: Dict[str, Any] = {
+        "max_workers": num_workers,
+    }
+    if sys.version_info >= (3, 11):
+        kwargs["max_tasks_per_child"] = max_tasks_per_child
+    elif max_tasks_per_child is not None:
+        logger.warning(
+            "max_tasks_per_child is only supported in Python 3.11+. "
+            "Ignoring max_tasks_per_child and using spawn start method."
+        )
+        kwargs["mp_context"] = mp.get_context("spawn")
+    if sys.platform.startswith("linux"):
+        kwargs["mp_context"] = mp.get_context("spawn")
+    return kwargs
+
+
 class ProcessParallelController:
     """Controller for process-based parallel evolution"""
 
@@ -687,6 +786,8 @@ class ProcessParallelController:
         evolution_tracer=None,
         file_suffix: str = ".py",
         island_selector: Optional[IslandSelector] = None,
+        log_file: Optional[str] = None,
+        run_id: Optional[str] = None,
     ):
         self.config = config
         self.evaluation_file = evaluation_file
@@ -694,6 +795,8 @@ class ProcessParallelController:
         self.evolution_tracer = evolution_tracer
         self.file_suffix = file_suffix
         self.island_selector = island_selector
+        self.log_file = log_file
+        self.run_id = run_id
 
         self.executor: Optional[ProcessPoolExecutor] = None
         self.shutdown_event = mp.Event()
@@ -764,28 +867,29 @@ class ProcessParallelController:
 
         # Pass current environment to worker processes
         import os
-        import sys
 
         current_env = dict(os.environ)
 
-        executor_kwargs = {
-            "max_workers": self.num_workers,
-            "initializer": _worker_init,
-            "initargs": (config_dict, self.evaluation_file, current_env),
-        }
-        if sys.version_info >= (3, 11):
-            logger.info(f"Set max {self.config.max_tasks_per_child} tasks per child")
-            executor_kwargs["max_tasks_per_child"] = self.config.max_tasks_per_child
-        elif self.config.max_tasks_per_child is not None:
-            logger.warn(
-                "max_tasks_per_child is only supported in Python 3.11+. "
-                "Ignoring max_tasks_per_child and using spawn start method."
-            )
-            executor_kwargs["mp_context"] = mp.get_context("spawn")
+        # cloudpickle the config: the spawn start method pickles initargs
+        # with the standard pickle, which cannot carry custom model
+        # factories (e.g. init_client lambdas) that the config may contain.
+        import cloudpickle
+
+        config_blob = cloudpickle.dumps(config_dict)
+
+        executor_kwargs = _executor_kwargs(self.num_workers, self.config.max_tasks_per_child)
+        executor_kwargs["initializer"] = _worker_init
+        executor_kwargs["initargs"] = (
+            config_blob,
+            self.evaluation_file,
+            current_env,
+            self.log_file,
+            self.run_id,
+        )
 
         # Create process pool with initializer
         self.executor = ProcessPoolExecutor(**executor_kwargs)
-        logger.info(f"Started process pool with {self.num_workers} processes")
+        logger.info(f"Started process pool with {self.num_workers} workers")
 
     def stop(self) -> None:
         """Stop the process pool"""
