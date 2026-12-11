@@ -244,11 +244,13 @@ def select_island(context):
     # Schedule the next iteration on the island with the fewest pending tasks.
     return min(range(len(context.islands)), key=lambda i: context.pending_counts[i])
 
-result = run_evolution(
-    initial_program="program.py",
-    evaluator="evaluator.py",
-    island_selector=select_island,
-)
+
+if __name__ == "__main__":  # required: spawned workers import this module
+    result = run_evolution(
+        initial_program="program.py",
+        evaluator="evaluator.py",
+        island_selector=select_island,
+    )
 ```
 
 The selector receives a read-only `IslandSelectionContext` with the iteration number,
@@ -271,7 +273,9 @@ strategy = PopulationStrategy(
         candidate.metrics["combined_score"] >= incumbent.metrics["combined_score"]
     ),
 )
-result = run_evolution("program.py", "evaluator.py", population_strategy=strategy)
+
+if __name__ == "__main__":  # required: spawned workers import this module
+    result = run_evolution("program.py", "evaluator.py", population_strategy=strategy)
 ```
 
 Other optional hooks are `admit(state, candidate, island) -> bool`,

@@ -486,6 +486,8 @@ class OpenEvolve:
                 self.evolution_tracer,
                 file_suffix=self.config.file_suffix,
                 island_selector=self.island_selector,
+                log_file=getattr(self, "_log_file", None),
+                run_id=self.run_id,
             )
 
             # Set up signal handlers for graceful shutdown
