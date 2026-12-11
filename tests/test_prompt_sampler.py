@@ -19,6 +19,43 @@ class TestPromptSampler(unittest.TestCase):
         config = Config()
         self.prompt_sampler = PromptSampler(config.prompt)
 
+    def test_fitness_trend_uses_the_current_programs_parent(self):
+        for peer_score in (0.8, 0.3):
+            with self.subTest(peer_score=peer_score):
+                prompt = self.prompt_sampler.build_prompt(
+                    program_metrics={"combined_score": 0.8},
+                    lineage_parent_metrics={"combined_score": 0.95},
+                    previous_programs=[{"metrics": {"combined_score": peer_score}}],
+                )["user"]
+                self.assertIn("Fitness declined: 0.9500 → 0.8000", prompt)
+
+    def test_zero_is_a_valid_parent_score(self):
+        prompt = self.prompt_sampler.build_prompt(
+            program_metrics={"combined_score": 0.8},
+            lineage_parent_metrics={"combined_score": 0.0},
+        )["user"]
+        self.assertIn("Fitness improved: 0.0000 → 0.8000", prompt)
+
+    def test_seed_has_no_fitness_trend_or_history_outcome_against_zero(self):
+        metrics = {"combined_score": 0.8}
+        prompt = self.prompt_sampler.build_prompt(
+            program_metrics=metrics,
+            previous_programs=[{"metrics": metrics}],
+        )["user"]
+        self.assertNotIn("Fitness unchanged", prompt)
+        self.assertIn("No comparable parent metrics", prompt)
+
+    def test_history_compares_only_metrics_present_in_both_versions(self):
+        prompt = self.prompt_sampler.build_prompt(
+            previous_programs=[
+                {
+                    "metrics": {"score": 0.0, "new_metric": 1.0},
+                    "metadata": {"parent_metrics": {"score": 1.0}},
+                }
+            ],
+        )["user"]
+        self.assertIn("Regression in all metrics with a baseline", prompt)
+
     def test_build_prompt(self):
         """Test building a prompt"""
         current_program = "def test(): pass"
