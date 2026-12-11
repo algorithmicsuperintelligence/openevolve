@@ -28,6 +28,12 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument("--config", "-c", help="Path to configuration file (YAML)", default=None)
+    parser.add_argument(
+        "--config-override",
+        action="append",
+        metavar="KEY=VALUE",
+        help="Apply a Hydra override to --config (repeatable, requires openevolve[hydra])",
+    )
 
     parser.add_argument("--output", "-o", help="Output directory for results", default=None)
 
@@ -77,7 +83,10 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--secondary-model", help="Secondary LLM model name", default=None)
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.config_override and not args.config:
+        parser.error("--config-override requires --config")
+    return args
 
 
 def parse_evaluator_args(raw: str) -> Dict[str, Any]:
@@ -129,7 +138,7 @@ async def main_async() -> int:
         return 1
 
     # Load base config from file or defaults
-    config = load_config(args.config)
+    config = load_config(args.config, overrides=args.config_override)
 
     # Apply evaluator args CLI override (kwargs forwarded to evaluate(), issue #474)
     if args.evaluator_args is not None:

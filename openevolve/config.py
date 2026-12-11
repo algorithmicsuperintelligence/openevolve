@@ -7,7 +7,8 @@ import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union, cast
 
 import dacite
 import yaml
@@ -18,6 +19,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ENV_VAR_PATTERN = re.compile(r"^\$\{([^}]+)\}$")  # ${VAR}
+_HYDRA_LOCK = Lock()
+
+
+def _compose_hydra_config(path: Path, overrides: Optional[List[str]]) -> Dict[str, Any]:
+    try:
+        from hydra import compose, initialize_config_dir
+        from hydra.core.global_hydra import GlobalHydra
+        from omegaconf import OmegaConf
+    except ImportError as exc:
+        raise ImportError("Install 'openevolve[hydra]' to compose Hydra configs.") from exc
+
+    if path.suffix != ".yaml":
+        raise ValueError("Hydra configuration files require the .yaml extension.")
+
+    # Hydra's Compose API shares one initialization context across threads.
+    with _HYDRA_LOCK:
+        if GlobalHydra.instance().is_initialized():
+            raise ValueError(
+                "Hydra is already initialized. Compose the config in your application and "
+                "pass the resolved mapping to Config.from_dict()."
+            )
+        with initialize_config_dir(config_dir=str(path.parent), version_base="1.3"):
+            config = compose(config_name=path.name, overrides=overrides)
+            return cast(
+                Dict[str, Any], OmegaConf.to_container(config, resolve=True, throw_on_missing=True)
+            )
 
 
 def _resolve_env_var(value: Optional[str]) -> Optional[str]:
@@ -504,11 +531,15 @@ class Config:
     max_tasks_per_child: Optional[int] = None
 
     @classmethod
-    def from_yaml(cls, path: Union[str, Path]) -> "Config":
+    def from_yaml(
+        cls, path: Union[str, Path], *, overrides: Optional[List[str]] = None
+    ) -> "Config":
         """Load configuration from a YAML file"""
         config_path = Path(path).resolve()
         with open(config_path, "r", encoding="utf-8") as f:
             config_dict = yaml.safe_load(f)
+        if overrides or (isinstance(config_dict, dict) and "defaults" in config_dict):
+            config_dict = _compose_hydra_config(config_path, overrides)
         config = cls.from_dict(config_dict)
 
         # Resolve template_dir relative to config file location
@@ -629,7 +660,9 @@ class Config:
             yaml.dump(self.to_dict(), f, default_flow_style=False)
 
 
-def load_config(config_path: Optional[Union[str, Path]] = None) -> Config:
+def load_config(
+    config_path: Optional[Union[str, Path]] = None, *, overrides: Optional[List[str]] = None
+) -> Config:
     """Load configuration from a YAML file or use defaults
 
     Raises:
@@ -639,8 +672,10 @@ def load_config(config_path: Optional[Union[str, Path]] = None) -> Config:
         # A mistyped path must not silently run with the default configuration
         if not os.path.exists(config_path):
             raise FileNotFoundError(f"Configuration file '{config_path}' not found")
-        config = Config.from_yaml(config_path)
+        config = Config.from_yaml(config_path, overrides=overrides)
     else:
+        if overrides:
+            raise ValueError("Hydra overrides require a config file.")
         config = Config()
 
         # Use environment variables if available
