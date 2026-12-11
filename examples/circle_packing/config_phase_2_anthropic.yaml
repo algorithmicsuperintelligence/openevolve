@@ -5,9 +5,9 @@ log_level: "INFO"
 
 # LLM configuration
 llm:
-  primary_model: "claude-sonnet-4-5-20250929"
+  primary_model: "claude-sonnet-5-5"
   primary_model_weight: 0.8
-  secondary_model: "claude-opus-4-5-20251101"
+  secondary_model: "claude-opus-5-5"
   secondary_model_weight: 0.2
   api_base: "https://api.anthropic.com/v1"
   api_key: "${ANTHROPIC_API_KEY}"
