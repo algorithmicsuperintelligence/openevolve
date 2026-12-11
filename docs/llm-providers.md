@@ -41,6 +41,24 @@ llm:
   primary_model: "codellama:7b"
 ```
 
+### Apple Silicon (Rapid-MLX)
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple Silicon Macs through an OpenAI-compatible API:
+
+```bash
+pip install rapid-mlx
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+export OPENAI_API_KEY="local"  # any non-empty value
+```
+
+```yaml
+# config.yaml
+llm:
+  api_base: "http://localhost:8000/v1"
+  primary_model: "mlx-community/Qwen3.5-4B-MLX-4bit"  # an id from GET /v1/models
+  primary_model_weight: 1.0
+```
+
 ### OptiLLM (Advanced)
 
 For maximum flexibility with rate limiting, model routing, and test-time compute:
