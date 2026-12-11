@@ -418,7 +418,7 @@ class ALEBenchExampleTests(unittest.TestCase):
         # count first: two accepted at (clamped) max cost still outrank one
         # accepted at zero cost
         self.assertGreater(
-            fit([self._case(AC, 9.9e12), self._case(AC, 9.9e12)], AC),
+            fit([self._case(AC, 9.9e14), self._case(AC, 9.9e14)], AC),
             fit([self._case(AC, 0)], AC),
         )
         self.assertGreater(fit(two_accepted, AC), fit(one_failed, WA))
@@ -430,14 +430,31 @@ class ALEBenchExampleTests(unittest.TestCase):
         # all failed: zero
         self.assertEqual(fit([self._case(WA, 0)], WA), 0.0)
 
-        # codex reproduction: two 50-case fully accepted public payloads
-        # with totals 50,000,000 vs 50,000,001 must NOT tie (the earlier
-        # accepted-count fallback gave both exactly 50.0).
-        base = [self._case(AC, 1_000_000)] * 50
-        cheaper = fit(base, AC)
-        pricier = fit(base[:-1] + [self._case(AC, 1_000_001)], AC)
+        # two 50-case fully accepted public payloads at the EXACT totals
+        # measured in the pilot run must NOT tie: the seed's
+        # 16078000000000 tied with a genuinely better 11512918776929
+        # candidate under the 1e13 bound (both clamped to 49.0000000000001).
+        seed_total = 16078000000000.0
+        better_total = 11512918776929.0
+        per = seed_total / 50
+        seed_cases = [self._case(AC, per)] * 50
+        better_cases = [self._case(AC, better_total / 50)] * 50
+        cheaper = fit(better_cases, AC)
+        pricier = fit(seed_cases, AC)
         self.assertGreater(cheaper, pricier)
-        self.assertAlmostEqual(cheaper - pricier, 1e-13, delta=1e-14)
+        self.assertAlmostEqual(cheaper - pricier, (seed_total - better_total) / 1e15, delta=1e-14)
+        # count priority survives the clamp: 50 accepted at clamped cost
+        # still outranks 49 accepted at zero cost (both round to 49.0
+        # without the nextafter floor).
+        self.assertGreater(
+            fit([self._case(AC, 2e15)] * 50, AC),
+            fit([self._case(AC, 0)] * 49 + [self._case(WA, 0)], AC),
+        )
+        # totals above the bound clamp (degenerate, documented)
+        self.assertEqual(
+            fit([self._case(AC, 2e15)], AC),
+            fit([self._case(AC, 5e15)], AC),
+        )
 
     def test_remove_eval_containers_targets_only_this_eval(self):
         # the parent's container cleanup must remove exactly the containers
