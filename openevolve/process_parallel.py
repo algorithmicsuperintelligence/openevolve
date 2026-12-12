@@ -94,6 +94,10 @@ class SerializableResult:
 EVOLUTION_MODE_DIFF = "diff"
 EVOLUTION_MODE_FULL_REWRITE = "full_rewrite"
 
+# Extra seconds a running iteration gets on top of evaluator.timeout before the
+# controller gives up on it (LLM generation, prompt building, result transfer).
+_ITERATION_TIMEOUT_BUFFER_SECONDS = 30
+
 
 def _choose_evolution_mode(config: Config, iteration: int) -> str:
     """Pick diff or full rewrite for one iteration.
@@ -1063,18 +1067,32 @@ class ProcessParallelController:
         else:
             logger.info("Early stopping disabled")
 
+        # Use evaluator timeout + buffer to gracefully handle stuck processes.
+        # The clock for an iteration starts when its future is first seen running,
+        # so tasks still queued in the pool are not counted against it.
+        timeout_seconds = self.config.evaluator.timeout + _ITERATION_TIMEOUT_BUFFER_SECONDS
+        running_since: Dict[int, float] = {}
+
         # Process results as they complete
         while (
             pending_futures
             and completed_iterations < max_iterations
             and not self.shutdown_event.is_set()
         ):
-            # Find completed futures
+            # Find completed (or timed-out) futures
             completed_iteration = None
+            timed_out = False
+            now = time.monotonic()
             for iteration, future in list(pending_futures.items()):
                 if future.done():
                     completed_iteration = iteration
                     break
+                if future.running():
+                    started = running_since.setdefault(iteration, now)
+                    if now - started > timeout_seconds:
+                        completed_iteration = iteration
+                        timed_out = True
+                        break
 
             if completed_iteration is None:
                 await asyncio.sleep(0.01)
@@ -1082,11 +1100,12 @@ class ProcessParallelController:
 
             # Process completed result
             future = pending_futures.pop(completed_iteration)
+            running_since.pop(completed_iteration, None)
 
             try:
-                # Use evaluator timeout + buffer to gracefully handle stuck processes
-                timeout_seconds = self.config.evaluator.timeout + 30
-                result = future.result(timeout=timeout_seconds)
+                if timed_out:
+                    raise FutureTimeoutError()
+                result = future.result()
 
                 token_str = ""
                 if isinstance(result.token_usage, dict):
@@ -1388,7 +1407,8 @@ class ProcessParallelController:
                 self.last_iteration_error = f"Iteration timed out after {timeout_seconds}s"
                 logger.error(
                     f"⏰ Iteration {completed_iteration} timed out after {timeout_seconds}s "
-                    f"(evaluator timeout: {self.config.evaluator.timeout}s + 30s buffer). "
+                    f"(evaluator timeout: {self.config.evaluator.timeout}s + "
+                    f"{_ITERATION_TIMEOUT_BUFFER_SECONDS}s buffer). "
                     f"Canceling future and continuing with next iteration."
                 )
                 # Cancel the future to clean up the process
