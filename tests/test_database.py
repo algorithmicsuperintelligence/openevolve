@@ -2,8 +2,11 @@
 Tests for ProgramDatabase in openevolve.database
 """
 
+import sys
+import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
 
@@ -410,6 +413,43 @@ class TestProgramDatabase(unittest.TestCase):
 
         self.assertGreaterEqual(bin_idx, 0)
         self.assertLess(bin_idx, self.db.feature_bins)
+
+    def test_levenshtein_diversity_in_archive_and_island_stats(self):
+        codes = ["def f(a, b): return a - b", "def f(a, b): return b - a"]
+        for metric, expected in [("edit_distance", 0), ("feature_based", 0), ("levenshtein", 2)]:
+            with self.subTest(metric=metric), tempfile.TemporaryDirectory() as checkpoint:
+                config = Config().database
+                config.num_islands = 1
+                config.feature_dimensions = ["diversity"]
+                config.diversity_metric = metric
+                db = ProgramDatabase(config)
+                for i, code in enumerate(codes):
+                    db.add(Program(id=str(i), code=code, metrics={"combined_score": 1.0}))
+                self.assertEqual(db.feature_stats["diversity"]["max"], expected)
+                self.assertEqual(db.get_island_stats()[0]["diversity"], expected)
+                db.save(checkpoint)
+                config.db_path = checkpoint
+                restored = ProgramDatabase(config)
+                self.assertEqual(restored.get_island_stats()[0]["diversity"], expected)
+
+    def test_levenshtein_selects_the_most_distant_reference(self):
+        config = Config().database
+        config.diversity_metric = "levenshtein"
+        config.diversity_reference_size = 2
+        db = ProgramDatabase(config)
+        for code in ["aaaabbbb", "aaababbb", "bbbbaaaa"]:
+            db.add(Program(id=code, code=code, metrics={"combined_score": 1.0}))
+        with patch("openevolve.database.random.randint", return_value=0):
+            db._update_diversity_reference_set()
+        self.assertEqual(db.diversity_reference_set, ["aaaabbbb", "bbbbaaaa"])
+
+    def test_levenshtein_extra_is_only_required_for_exact_distance(self):
+        config = Config().database
+        with patch.dict(sys.modules, {"rapidfuzz.distance": None}):
+            ProgramDatabase(config)
+            config.diversity_metric = "levenshtein"
+            with self.assertRaisesRegex(ImportError, r"openevolve\[levenshtein\]"):
+                ProgramDatabase(config)
 
     def test_fast_code_diversity_function(self):
         """Test the _fast_code_diversity function"""

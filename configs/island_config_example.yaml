@@ -34,7 +34,7 @@ database:
   elite_selection_ratio: 0.1
   exploration_ratio: 0.3
   exploitation_ratio: 0.7
-  # Note: diversity_metric fixed to "edit_distance"
+  # Use diversity_metric: "levenshtein" for exact distances with openevolve[levenshtein].
   
   # Feature map dimensions for MAP-Elites
   # Default if not specified: ["complexity", "diversity"]

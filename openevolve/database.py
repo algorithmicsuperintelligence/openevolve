@@ -18,7 +18,7 @@ from numbers import Integral
 from types import MappingProxyType
 
 # FileLock removed - no longer needed with threaded parallel processing
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 
@@ -342,6 +342,15 @@ class ProgramDatabase:
         # log_island_status() -> get_island_stats() -> _calculate_island_diversity()
         # -> _fast_code_diversity(), which needs this cache.
         self._code_shape_cache: Dict[str, Tuple[int, int, frozenset]] = {}
+        self._code_distance: Callable[[str, str], float] = self._fast_code_diversity
+        if config.diversity_metric == "levenshtein":
+            try:
+                from rapidfuzz.distance import Levenshtein
+            except ImportError as exc:
+                raise ImportError(
+                    "Install 'openevolve[levenshtein]' to use the levenshtein diversity metric."
+                ) from exc
+            self._code_distance = Levenshtein.distance
 
         # In-memory program storage
         self.programs: Dict[str, Program] = {}
@@ -2430,8 +2439,7 @@ class ProgramDatabase:
                 if comparisons >= max_comparisons:
                     break
 
-                # Use fast approximation instead of expensive edit distance
-                diversity = self._fast_code_diversity(prog1.code, prog2.code)
+                diversity = self._code_distance(prog1.code, prog2.code)
                 total_diversity += diversity
                 comparisons += 1
 
@@ -2511,7 +2519,7 @@ class ProgramDatabase:
         diversity_scores = []
         for ref_code in self.diversity_reference_set:
             if ref_code != program.code:  # Don't compare with itself
-                diversity_scores.append(self._fast_code_diversity(program.code, ref_code))
+                diversity_scores.append(self._code_distance(program.code, ref_code))
 
         diversity = (
             sum(diversity_scores) / max(1, len(diversity_scores)) if diversity_scores else 0.0
@@ -2550,7 +2558,7 @@ class ProgramDatabase:
                     # Calculate minimum diversity to selected programs
                     min_div = float("inf")
                     for selected_prog in selected:
-                        div = self._fast_code_diversity(candidate.code, selected_prog.code)
+                        div = self._code_distance(candidate.code, selected_prog.code)
                         min_div = min(min_div, div)
 
                     if min_div > max_diversity:
