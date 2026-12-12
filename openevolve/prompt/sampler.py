@@ -276,7 +276,10 @@ class PromptSampler:
 
         # Format previous attempts (most recent first)
         previous_attempts_str = ""
-        selected_previous = previous_programs[-min(3, len(previous_programs)) :]
+        limit = self.config.num_previous_attempts
+        if limit is None:
+            limit = 3
+        selected_previous = previous_programs[-limit:] if limit else []
 
         for i, program in enumerate(reversed(selected_previous)):
             attempt_number = len(previous_programs) - i
@@ -480,7 +483,7 @@ class PromptSampler:
 
         # Format inspirations section
         inspirations_section_str = self._format_inspirations_section(
-            deduped_inspirations, language, feature_dimensions
+            deduped_inspirations[: self.config.num_inspirations], language, feature_dimensions
         )
 
         # Combine into full history

@@ -3,6 +3,7 @@ Tests for PromptSampler in openevolve.prompt.sampler
 """
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,6 +53,45 @@ class TestPromptSampler(unittest.TestCase):
         self.assertIn("def test(): pass", prompt["user"])
         # Check that the score value appears in the prompt (either as fitness or metrics)
         self.assertIn("0.5", prompt["user"])
+
+    def test_history_section_limits(self):
+        programs = [
+            {"id": str(i), "code": f"code_{i}", "metadata": {"changes": f"change_{i}"}}
+            for i in range(5)
+        ]
+        for attempts, inspirations, expected_changes, expected_codes in [
+            (None, None, [4, 3, 2], [1, 2, 3, 4]),
+            (4, 1, [4, 3, 2, 1], [1]),
+            (0, 0, [], []),
+            (10, 10, [4, 3, 2, 1, 0], [1, 2, 3, 4]),
+        ]:
+            with self.subTest(attempts=attempts, inspirations=inspirations):
+                config = Config.from_dict(
+                    {
+                        "prompt": {
+                            "num_top_programs": 1,
+                            "num_previous_attempts": attempts,
+                            "num_inspirations": inspirations,
+                        }
+                    }
+                )
+                prompt = PromptSampler(config.prompt).build_prompt(
+                    current_program="current",
+                    previous_programs=programs,
+                    top_programs=programs[:1],
+                    inspirations=programs,
+                )["user"]
+                self.assertEqual(
+                    [int(i) for i in re.findall(r"- Changes: change_(\d+)", prompt)],
+                    expected_changes,
+                )
+                self.assertEqual([i for i in range(1, 5) if f"code_{i}" in prompt], expected_codes)
+                self.assertEqual(prompt.count("code_0"), 1)
+
+    def test_negative_history_limits_are_rejected(self):
+        for name in ("num_previous_attempts", "num_inspirations"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                Config.from_dict({"prompt": {name: -1}})
 
     def test_top_program_metrics_use_neutral_descriptions(self):
         """Report metric values without inferring that they indicate good performance."""

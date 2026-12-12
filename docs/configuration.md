@@ -45,12 +45,21 @@ prompt:
   # Sophisticated inspiration system
   num_top_programs: 3         # Best performers
   num_diverse_programs: 2     # Creative exploration
+  num_previous_attempts: 4    # Ranked island programs to summarize under Previous Attempts
+  num_inspirations: 1         # Island programs to sample as inspirations
   include_artifacts: true     # Execution feedback
   
   # Custom templates
   template_dir: "custom_prompts/"
   use_template_stochasticity: true  # Randomized prompts
 ```
+
+The two optional counts accept non-negative integers. A zero omits entries from that
+section. When `num_previous_attempts` is unset, the worker passes the top
+`num_top_programs` programs and the prompt summarizes the last three of those at most.
+When `num_inspirations` is unset, the worker samples up to `num_diverse_programs`
+inspirations. Fewer may appear when the island has fewer candidates or when a sampled
+program already appears among the top or diverse programs.
 
 For Gemini embeddings, set `GEMINI_API_KEY`. `GOOGLE_API_KEY` is also supported
 as a fallback. OpenEvolve uses Google's OpenAI-compatible endpoint automatically.
