@@ -351,8 +351,8 @@ class DatabaseConfig:
     elite_selection_ratio: float = 0.1
     exploration_ratio: float = 0.2
     exploitation_ratio: float = 0.7
-    # Note: diversity_metric fixed to "edit_distance"
-    diversity_metric: str = "edit_distance"  # Options: "edit_distance", "feature_based"
+    # The historical "edit_distance" setting uses a code-shape approximation.
+    diversity_metric: str = "edit_distance"  # Set to "levenshtein" for exact character edits.
 
     # Feature map dimensions for MAP-Elites
     # Default to complexity and diversity for better exploration

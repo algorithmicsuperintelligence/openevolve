@@ -120,7 +120,8 @@ database:
   elite_selection_ratio: 0.1          # Ratio of elite programs to select
   exploration_ratio: 0.2              # Ratio of exploration vs exploitation
   exploitation_ratio: 0.7             # Ratio of exploitation vs random selection
-  # Note: diversity_metric is fixed to "edit_distance" (feature_based not implemented)
+  # Install openevolve[levenshtein] and use "levenshtein" for exact character distances.
+  diversity_metric: "edit_distance"   # Fast approximation based on code shape
 
   # Feature map dimensions for MAP-Elites
   # Default if not specified: ["complexity", "diversity"]

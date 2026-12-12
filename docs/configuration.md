@@ -100,6 +100,16 @@ database:
 
 **Important**: Return raw values from evaluator, OpenEvolve handles binning automatically.
 
+The default `database.diversity_metric: edit_distance` estimates distance from code length,
+newline count and character set. The legacy `feature_based` setting uses the same estimate.
+For example, `a - b` and `b - a` have the same shape and an estimated distance of zero.
+
+To count individual character insertions, deletions and substitutions, install
+`pip install 'openevolve[levenshtein]'` and set `database.diversity_metric: levenshtein`.
+The two expressions above then have distance two. The database uses this metric for the
+built-in diversity dimension, for selecting reference programs and for island statistics.
+Use the same metric when resuming a run so saved MAP-Elites cells retain their meaning.
+
 ## Passing Arguments to Your Evaluator
 
 If your `evaluate()` function takes extra keyword arguments beyond the program
