@@ -2584,6 +2584,16 @@ class ProgramDatabase:
         self.diversity_reference_set = []
         logger.debug("Diversity cache invalidated")
 
+    @staticmethod
+    def _is_finite_feature_value(value: Any) -> bool:
+        """Whether a feature value is a finite real number (bools excluded)"""
+        if isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(value)
+        except (TypeError, ValueError):
+            return False
+
     def _update_feature_stats(self, feature_name: str, value: float) -> None:
         """
         Update statistics for a feature dimension
@@ -2592,6 +2602,12 @@ class ProgramDatabase:
             feature_name: Name of the feature dimension
             value: New value to incorporate into stats
         """
+        # A single NaN or infinite value would turn min/max into nan or +/-inf, and
+        # every later finite value would then scale to the same bin. Leave the stats
+        # untouched; _scale_feature_value puts non-finite values in bin 0.
+        if not self._is_finite_feature_value(value):
+            return
+
         if feature_name not in self.feature_stats:
             self.feature_stats[feature_name] = {
                 "min": value,
@@ -2623,6 +2639,9 @@ class ProgramDatabase:
         Returns:
             Scaled value in range [0, 1]
         """
+        if not self._is_finite_feature_value(value):
+            return 0.0
+
         if feature_name not in self.feature_stats:
             # No stats yet, return normalized by a reasonable default
             return min(1.0, max(0.0, value))
