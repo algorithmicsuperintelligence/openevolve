@@ -444,6 +444,11 @@ class EvaluatorConfig:
     # LLM-based feedback
     use_llm_feedback: bool = False
     llm_feedback_weight: float = 0.1
+    # [low, high]: judge scores outside this range are discarded. None uses [0.0, 1.0]
+    # with the built-in evaluation template and no bounds with a custom one.
+    llm_score_bounds: Optional[List[float]] = None
+    # Remove comments and docstrings from Python candidates before judging them.
+    llm_feedback_strip_comments: bool = False
 
     # Artifact handling
     enable_artifacts: bool = True
@@ -464,6 +469,21 @@ class EvaluatorConfig:
     def __post_init__(self):
         if self.result_timeout is not None:
             validate_result_timeout(self.result_timeout)
+
+        bounds = self.llm_score_bounds
+        if bounds is not None:
+            if (
+                not isinstance(bounds, (list, tuple))
+                or len(bounds) != 2
+                or any(isinstance(b, bool) or not isinstance(b, (int, float)) for b in bounds)
+                or any(math.isnan(b) for b in bounds)
+                or bounds[0] > bounds[1]
+            ):
+                raise ValueError(
+                    "evaluator.llm_score_bounds must be null or [low, high] with low <= high, "
+                    f"got {bounds!r}"
+                )
+            self.llm_score_bounds = [float(b) for b in bounds]
 
 
 def validate_result_timeout(value) -> float:

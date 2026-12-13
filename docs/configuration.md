@@ -177,6 +177,15 @@ evaluator through environment variables. (Note: custom top-level keys in
   If there is already a `combined_score` and the judge returns numeric scores,
   the final score is 70% evaluator score and 30% mean judge score.
   `llm_feedback_weight` scales the reported judge metrics, not that blend.
+- `evaluator.llm_score_bounds` (`[low, high]`) discards judge scores outside the
+  range before they are averaged or blended, the same way non-finite scores are
+  discarded. Left at `null`, the built-in evaluation template (which asks for
+  0.0–1.0) is bounded to `[0.0, 1.0]`, and a custom `evaluation` template in
+  `prompt.template_dir` keeps any finite scale. Set explicit bounds for a custom
+  scale, or `[-.inf, .inf]` to turn the check off.
+- `evaluator.llm_feedback_strip_comments: true` removes comments and docstrings
+  from Python candidates before they are shown to the judge, so text in comments
+  cannot steer the judge's scores. Code in other languages is sent unchanged.
 - `prompt.use_template_stochasticity` samples wording from
   `prompt.template_variations` for matching placeholders in the user template.
   It changes the prompt text, not how a candidate is scored. Use fixed wording

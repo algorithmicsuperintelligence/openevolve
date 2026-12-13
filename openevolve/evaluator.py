@@ -6,6 +6,7 @@ import asyncio
 import functools
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import math
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -27,9 +29,94 @@ from openevolve.database import ProgramDatabase
 from openevolve.evaluation_result import EvaluationResult
 from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.prompt.sampler import PromptSampler
+from openevolve.prompt.templates import TemplateManager
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import get_fitness_score, is_failed_evaluation
+
+# Scale the built-in evaluation template asks the judge to use.
+BUILTIN_LLM_SCORE_BOUNDS = (0.0, 1.0)
+
+_STRING_STARTS = {
+    getattr(tokenize, name)
+    for name in ("FSTRING_START", "TSTRING_START")
+    if hasattr(tokenize, name)
+}
+_STRING_ENDS = {
+    getattr(tokenize, name) for name in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, name)
+}
+
+
+@functools.lru_cache(maxsize=1)
+def _builtin_evaluation_template() -> str:
+    return TemplateManager().get_template("evaluation")
+
+
+def _string_run_end(tokens: List[tokenize.TokenInfo], index: int) -> Optional[int]:
+    """Index of the last token in the run of string literals starting at index, if any."""
+    last = None
+    depth = 0
+    while index < len(tokens):
+        token_type = tokens[index].type
+        if depth:
+            if token_type in _STRING_STARTS:
+                depth += 1
+            elif token_type in _STRING_ENDS:
+                depth -= 1
+                if not depth:
+                    last = index
+        elif token_type == tokenize.STRING:
+            last = index
+        elif token_type in _STRING_STARTS:
+            depth = 1
+        else:
+            break
+        index += 1
+    return last
+
+
+def strip_python_comments(code: str) -> str:
+    """Remove comments and docstring-style string statements from Python source.
+
+    A string that forms a whole statement (docstrings included) becomes ``""`` so the
+    surrounding block stays valid; string literals used in expressions are kept.
+    Raises tokenize.TokenError or SyntaxError if the code cannot be tokenized.
+    """
+    lines = io.StringIO(code).readlines()
+    tokens = list(tokenize.generate_tokens(iter(lines).__next__))
+    line_starts = [0]
+    for line in lines:
+        line_starts.append(line_starts[-1] + len(line))
+
+    def offset(position: Tuple[int, int]) -> int:
+        return line_starts[position[0] - 1] + position[1]
+
+    edits = []
+    statement_start = True
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.type == tokenize.COMMENT:
+            start = offset(token.start)
+            while start > 0 and code[start - 1] in " \t":
+                start -= 1
+            edits.append((start, offset(token.end), ""))
+        elif statement_start:
+            last = _string_run_end(tokens, index)
+            following = tokens[last + 1] if last is not None and last + 1 < len(tokens) else None
+            if following is not None and (
+                following.type in (tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.COMMENT)
+                or following.string == ";"
+            ):
+                edits.append((offset(token.start), offset(tokens[last].end), '""'))
+                index = last
+        if token.type not in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+            statement_start = tokens[index].type == tokenize.NEWLINE or tokens[index].string == ";"
+        index += 1
+
+    for start, end, replacement in reversed(edits):
+        code = code[:start] + replacement + code[end:]
+    return code
 
 
 def _native_metric_value(value: Any) -> Any:
@@ -910,6 +997,40 @@ class Evaluator:
                 },
             )
 
+    def _llm_score_bounds(self) -> Optional[Tuple[float, float]]:
+        """Range a judge score must fall in to count, or None for no check.
+
+        Without an explicit evaluator.llm_score_bounds, only the built-in evaluation
+        template is bounded (to the 0.0-1.0 scale it asks for); custom judge prompts
+        keep whatever finite scale they define.
+        """
+        if self.config.llm_score_bounds is not None:
+            low, high = self.config.llm_score_bounds
+            return float(low), float(high)
+        template_manager = getattr(self.prompt_sampler, "template_manager", None)
+        if (
+            isinstance(template_manager, TemplateManager)
+            and template_manager.templates.get("evaluation") == _builtin_evaluation_template()
+        ):
+            return BUILTIN_LLM_SCORE_BOUNDS
+        return None
+
+    def _code_for_llm_judge(self, program_code: str) -> str:
+        """Candidate code as shown to the LLM judge (comments stripped if configured)."""
+        if not self.config.llm_feedback_strip_comments:
+            return program_code
+        if (self.program_suffix or "").lower() != ".py":
+            logger.debug(
+                "llm_feedback_strip_comments only supports Python; sending %s code unchanged",
+                self.program_suffix,
+            )
+            return program_code
+        try:
+            return strip_python_comments(program_code)
+        except (tokenize.TokenError, SyntaxError) as error:
+            logger.warning("Could not strip comments before LLM judging: %s", error)
+            return program_code
+
     async def _llm_evaluate(self, program_code: str, program_id: str = "") -> Dict[str, float]:
         """
         Use LLM to evaluate code quality
@@ -928,10 +1049,11 @@ class Evaluator:
             # Create prompt for LLM
             feature_dimensions = self._get_feature_dimensions()
             prompt = self.prompt_sampler.build_prompt(
-                current_program=program_code,
+                current_program=self._code_for_llm_judge(program_code),
                 template_key="evaluation",
                 feature_dimensions=feature_dimensions,
             )
+            score_bounds = self._llm_score_bounds()
 
             # Get LLM response
             responses = await self.llm_ensemble.generate_all_with_context(
@@ -995,6 +1117,16 @@ class Evaluator:
                         if not math.isfinite(score):
                             logger.warning(
                                 "Skipping non-finite LLM judge metric %s from judge %d", name, i
+                            )
+                            continue
+                        if score_bounds and not score_bounds[0] <= score <= score_bounds[1]:
+                            logger.warning(
+                                "Skipping LLM judge metric %s=%r from judge %d outside "
+                                "llm_score_bounds %s",
+                                name,
+                                score,
+                                i,
+                                list(score_bounds),
                             )
                             continue
                         weighted_metrics[name] = weighted_metrics.get(name, 0.0) + score * weight
