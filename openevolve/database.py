@@ -18,7 +18,7 @@ from numbers import Integral
 from types import MappingProxyType
 
 # FileLock removed - no longer needed with threaded parallel processing
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -1887,6 +1887,33 @@ class ProgramDatabase:
             parent_island = island_id
 
         parent_island %= len(self.islands)
+
+        if self.population_strategy and self.population_strategy.select_inspirations:
+            if n <= 0:
+                return []
+            snapshot = self._population_snapshot()
+            with _strategy_boundary():
+                chosen = self.population_strategy.select_inspirations(
+                    snapshot, snapshot.programs[parent.id], parent_island, n
+                )
+                if not isinstance(chosen, Sequence) or isinstance(chosen, (str, bytes)):
+                    raise ValueError(
+                        "population_strategy.select_inspirations must return a sequence of IDs"
+                    )
+                ids = tuple(chosen)
+                if (
+                    len(ids) > n
+                    or not all(isinstance(pid, str) for pid in ids)
+                    or len(set(ids)) != len(ids)
+                    or parent.id in ids
+                    or not set(ids) <= snapshot.islands[parent_island]
+                    or not all(pid in self.programs for pid in ids)
+                ):
+                    raise ValueError(
+                        "population_strategy.select_inspirations must return at most "
+                        f"{n} distinct non-parent program IDs from island {parent_island}"
+                    )
+            return [self.programs[pid] for pid in ids]
 
         # Get all programs from the current island
         island_program_ids = list(self.islands[parent_island])

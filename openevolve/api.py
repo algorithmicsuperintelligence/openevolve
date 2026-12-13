@@ -68,7 +68,8 @@ def run_evolution(
         island_selector: Optional callable that chooses an island ID from an
             IslandSelectionContext. When omitted, the existing balanced scheduling is used.
         population_strategy: Optional PopulationStrategy with decision hooks for
-            admission, cell replacement, archive membership, eviction, and migration.
+            admission, cell replacement, archive membership, eviction, migration,
+            and inspiration selection.
 
     Returns:
         EvolutionResult with best program and metrics

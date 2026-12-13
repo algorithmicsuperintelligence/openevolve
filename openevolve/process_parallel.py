@@ -1531,5 +1531,7 @@ class ProcessParallelController:
             return future
 
         except Exception as e:
+            if getattr(e, "_openevolve_strategy_error", False):
+                raise
             logger.error(f"Error submitting iteration {iteration}: {e}")
             return None
