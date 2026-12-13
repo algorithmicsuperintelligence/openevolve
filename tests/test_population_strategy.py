@@ -30,6 +30,63 @@ class TestPopulationStrategy(unittest.TestCase):
         self.config.num_islands = 2
         self.config.in_memory = True
 
+    def test_inspirations_follow_strategy_order_and_requested_island(self):
+        def select(snapshot, parent, island, limit):
+            self.assertEqual((parent.id, island, limit), ("seed", 1, 3))
+            with self.assertRaises(TypeError):
+                parent.metrics["combined_score"] = 0
+            return ["fast", "accurate"]
+
+        db = ProgramDatabase(self.config, PopulationStrategy(select_inspirations=select))
+        seed = program("seed", 0.5)
+        db.add(seed, target_island=0)
+        db.add(program("fast", 0.3), target_island=1)
+        db.add(program("accurate", 0.9), target_island=1)
+        # An archive fallback can supply a parent from a different island.
+        with patch.object(db, "_sample_from_archive_for_island", return_value=seed):
+            self.config.exploration_ratio = 0
+            self.config.exploitation_ratio = 1
+            _, inspirations = db.sample_from_island(1, num_inspirations=3)
+        self.assertEqual([p.id for p in inspirations], ["fast", "accurate"])
+
+    def test_invalid_inspirations_fail_before_worker_submission(self):
+        config = Config()
+        config.database.num_islands = 2
+        config.prompt.num_diverse_programs = 2
+        db = ProgramDatabase(config.database)
+        seed = program("a", 0.5)
+        db.add(seed, target_island=0)
+        for pid in ("b", "c", "d"):
+            db.add(program(pid, 0.4), target_island=0)
+        db.add(program("other", 0.6), target_island=1)
+        controller = ProcessParallelController(config, "unused.py", db)
+        with patch.object(db, "_sample_from_island_random", return_value=seed):
+            config.database.exploration_ratio = 1
+            for ids in (
+                ["a"],
+                ["b", "b"],
+                ["other"],
+                ["missing"],
+                ["b", "c", "d"],
+                "b",
+                {"b"},
+                None,
+            ):
+                with self.subTest(ids=ids):
+                    db.population_strategy = PopulationStrategy(
+                        select_inspirations=lambda *args: ids
+                    )
+                    with self.assertRaisesRegex(ValueError, "select_inspirations"):
+                        controller._submit_iteration(1, 0)
+
+    def test_inspirations_can_be_disabled_or_declined(self):
+        db = ProgramDatabase(self.config, PopulationStrategy(select_inspirations=lambda *args: []))
+        db.add(program("seed", 0.5))
+        db.add(program("elite", 0.9))
+        self.assertEqual(db.sample(num_inspirations=1)[1], [])
+        with patch.object(db, "_population_snapshot", side_effect=AssertionError):
+            self.assertEqual(db.sample(num_inspirations=0)[1], [])
+
     def test_admission_can_reject_without_mutating_database(self):
         seen = []
 

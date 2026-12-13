@@ -54,6 +54,8 @@ class PopulationStrategy:
     ``admit`` may reject a candidate after the initial seed, but cannot bypass
     database novelty checks.
     ``evict`` must return exactly the required number of eligible program IDs.
+    ``select_inspirations`` returns up to the requested number of distinct
+    non-parent IDs from the requested island, in prompt order.
     ``migrate`` returns moves; the database copies programs and checks duplicates.
     """
 
@@ -65,3 +67,6 @@ class PopulationStrategy:
     evict: Optional[Callable[[PopulationSnapshot, int, frozenset[str]], Sequence[str]]] = None
     migration_due: Optional[Callable[[PopulationSnapshot], bool]] = None
     migrate: Optional[Callable[[PopulationSnapshot], Sequence[MigrationMove]]] = None
+    select_inspirations: Optional[
+        Callable[[PopulationSnapshot, ProgramState, int, int], Sequence[str]]
+    ] = None

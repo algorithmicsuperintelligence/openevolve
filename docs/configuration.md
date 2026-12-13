@@ -287,6 +287,34 @@ the archive, population limits, and migration generations. Unspecified hooks ret
 the existing rules. `ProgramDatabase` validates decisions and applies all changes;
 the strategy never receives the mutable database. The initial seed cannot be rejected.
 
+### Choosing complementary inspirations
+
+Use `select_inspirations(state, parent, island, limit)` to decide which programs
+to show alongside a parent. For example, if an evaluator reports accuracy and
+throughput for every program, pick specialists that improve on the parent:
+
+```python
+from openevolve.population import PopulationStrategy
+
+def specialists(state, parent, island, limit):
+    candidates = [state.programs[pid] for pid in sorted(state.islands[island])]
+    chosen = []
+    if not candidates:
+        return []
+    for metric in ("accuracy", "throughput"):
+        best = max(candidates, key=lambda p: p.metrics[metric])
+        if best.metrics[metric] > parent.metrics[metric] and best.id not in chosen:
+            chosen.append(best.id)
+    return chosen[:limit]
+
+strategy = PopulationStrategy(select_inspirations=specialists)
+```
+
+Pass the strategy to `run_evolution` as above. The hook runs in the controller
+and returns up to `limit` distinct IDs from the requested island, excluding
+the parent. It can return an empty list. The worker still omits programs
+already shown in the top or diverse sections. A zero limit skips the hook.
+
 ## Artifacts
 
 **Artifacts side-channel** provides rich feedback to accelerate evolution:
