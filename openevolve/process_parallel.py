@@ -436,8 +436,10 @@ def _run_iteration(
         programs_for_prompt = island_programs[
             : _worker_config.prompt.num_top_programs + _worker_config.prompt.num_diverse_programs
         ]
-        # Best programs only (for previous attempts section, focused on top performers)
-        best_programs_only = island_programs[: _worker_config.prompt.num_top_programs]
+        previous_count = _worker_config.prompt.num_previous_attempts
+        if previous_count is None:
+            previous_count = _worker_config.prompt.num_top_programs
+        previous_programs = island_programs[:previous_count]
 
         # Build prompt
         if _worker_config.prompt.programs_as_changes_description:
@@ -453,7 +455,7 @@ def _run_iteration(
             current_program=parent.code,
             parent_program=parent.code,
             program_metrics=parent.metrics,
-            previous_programs=[p.to_dict() for p in best_programs_only],
+            previous_programs=[p.to_dict() for p in previous_programs],
             top_programs=[p.to_dict() for p in programs_for_prompt],
             inspirations=[p.to_dict() for p in inspirations],
             language=_worker_config.language,
@@ -1507,12 +1509,12 @@ class ProcessParallelController:
 
             # Use thread-safe sampling that doesn't modify shared state
             # This fixes the race condition from GitHub issue #246
-            # Inspirations are the diverse/creative examples; size them by
-            # num_diverse_programs (not num_top_programs) so the config parameter
-            # actually controls the inspiration count (GitHub issue #452).
+            inspiration_count = self.config.prompt.num_inspirations
+            if inspiration_count is None:
+                inspiration_count = self.config.prompt.num_diverse_programs
             parent, inspirations = self.database.sample_from_island(
                 island_id=target_island,
-                num_inspirations=self.config.prompt.num_diverse_programs,
+                num_inspirations=inspiration_count,
             )
 
             # Create database snapshot

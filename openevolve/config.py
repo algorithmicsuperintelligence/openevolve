@@ -327,6 +327,15 @@ class PromptConfig:
         None  # Deprecated: use suggest_simplification_after_chars
     )
 
+    num_previous_attempts: Optional[int] = None
+    num_inspirations: Optional[int] = None
+
+    def __post_init__(self):
+        for name in ("num_previous_attempts", "num_inspirations"):
+            count = getattr(self, name)
+            if count is not None and count < 0:
+                raise ValueError(f"prompt.{name} must be non-negative")
+
 
 @dataclass
 class DatabaseConfig:

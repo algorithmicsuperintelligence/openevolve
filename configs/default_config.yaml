@@ -66,6 +66,8 @@ prompt:
   # Number of examples to include in the prompt
   num_top_programs: 3                 # Number of top-performing programs to include
   num_diverse_programs: 2             # Number of diverse programs to include
+  num_previous_attempts: null         # By default, show up to 3 attempts from the top programs
+  num_inspirations: null              # By default, sample num_diverse_programs inspirations
 
   # Template stochasticity
   use_template_stochasticity: true    # Use random variations in templates for diversity
