@@ -1,8 +1,28 @@
 // Initial program for OpenEvolve on a Frontier-CS algorithmic-track problem.
-// Source: /home/rion/projects/Frontier-CS/algorithmic/problems/0/examples/reference.cpp
+// Source: Frontier-CS repository, algorithmic/problems/0/examples/reference.cpp (revision 61bfa6dd), wrapped by make_initial.py.
+//
+// The source file is distributed under the Frontier-CS MIT license:
+// Copyright (c) 2025 FrontierCS Team
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to
+// the following conditions: The above copyright notice and this permission
+// notice shall be included in all copies or substantial portions of the
+// Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+// KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+// OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+// IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+// CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+// SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+// https://github.com/FrontierCS/Frontier-CS/blob/main/LICENSE
+//
 // The whole file is one EVOLVE-BLOCK: evolve freely, but the problem checker
-// scores the output, so broken I/O scores zero. The per-case time limit from
-// the problem's config.yaml is enforced by the evaluator.
+// scores the output, so broken I/O scores zero. The per-case time and memory
+// limits from the problem's config.yaml are enforced by the evaluator.
 // EVOLVE-BLOCK-START
 /*
 SOURCE: Shang Zhou

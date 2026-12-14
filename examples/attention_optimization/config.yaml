@@ -108,14 +108,16 @@ database:
 # Evaluator configuration
 evaluator:
   timeout: 60
-  cascade_evaluation: true
-  cascade_thresholds: [0.5, 0.75]
+  # No evaluate_stage1 is defined in evaluator.py, so cascade evaluation
+  # would only log a warning and fall back to direct evaluation.
+  cascade_evaluation: false
   parallel_evaluations: 4
   use_llm_feedback: false
 
 # Evolution settings
 diff_based_evolution: true
-allow_full_rewrites: false
+full_rewrite_probability: 0.0  # no full rewrites while diff-based evolution is on
 
-# Add or modify this in config.yaml
-max_program_length: 55000  # Increase from default 10000
+# Cap candidate program size (this is the recognized key; the previous
+# max_program_length was silently ignored, leaving the 10000 default)
+max_code_length: 55000

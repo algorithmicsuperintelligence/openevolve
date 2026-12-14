@@ -45,12 +45,21 @@ prompt:
   # Sophisticated inspiration system
   num_top_programs: 3         # Best performers
   num_diverse_programs: 2     # Creative exploration
+  num_previous_attempts: 4    # Ranked island programs to summarize under Previous Attempts
+  num_inspirations: 1         # Island programs to sample as inspirations
   include_artifacts: true     # Execution feedback
   
   # Custom templates
   template_dir: "custom_prompts/"
   use_template_stochasticity: true  # Randomized prompts
 ```
+
+The two optional counts accept non-negative integers. A zero omits entries from that
+section. When `num_previous_attempts` is unset, the worker passes the top
+`num_top_programs` programs and the prompt summarizes the last three of those at most.
+When `num_inspirations` is unset, the worker samples up to `num_diverse_programs`
+inspirations. Fewer may appear when the island has fewer candidates or when a sampled
+program already appears among the top or diverse programs.
 
 For Gemini embeddings, set `GEMINI_API_KEY`. `GOOGLE_API_KEY` is also supported
 as a fallback. OpenEvolve uses Google's OpenAI-compatible endpoint automatically.
@@ -244,11 +253,13 @@ def select_island(context):
     # Schedule the next iteration on the island with the fewest pending tasks.
     return min(range(len(context.islands)), key=lambda i: context.pending_counts[i])
 
-result = run_evolution(
-    initial_program="program.py",
-    evaluator="evaluator.py",
-    island_selector=select_island,
-)
+
+if __name__ == "__main__":  # required: spawned workers import this module
+    result = run_evolution(
+        initial_program="program.py",
+        evaluator="evaluator.py",
+        island_selector=select_island,
+    )
 ```
 
 The selector receives a read-only `IslandSelectionContext` with the iteration number,
@@ -271,7 +282,9 @@ strategy = PopulationStrategy(
         candidate.metrics["combined_score"] >= incumbent.metrics["combined_score"]
     ),
 )
-result = run_evolution("program.py", "evaluator.py", population_strategy=strategy)
+
+if __name__ == "__main__":  # required: spawned workers import this module
+    result = run_evolution("program.py", "evaluator.py", population_strategy=strategy)
 ```
 
 Other optional hooks are `admit(state, candidate, island) -> bool`,
@@ -282,6 +295,34 @@ Other optional hooks are `admit(state, candidate, island) -> bool`,
 the archive, population limits, and migration generations. Unspecified hooks retain
 the existing rules. `ProgramDatabase` validates decisions and applies all changes;
 the strategy never receives the mutable database. The initial seed cannot be rejected.
+
+### Choosing complementary inspirations
+
+Use `select_inspirations(state, parent, island, limit)` to decide which programs
+to show alongside a parent. For example, if an evaluator reports accuracy and
+throughput for every program, pick specialists that improve on the parent:
+
+```python
+from openevolve.population import PopulationStrategy
+
+def specialists(state, parent, island, limit):
+    candidates = [state.programs[pid] for pid in sorted(state.islands[island])]
+    chosen = []
+    if not candidates:
+        return []
+    for metric in ("accuracy", "throughput"):
+        best = max(candidates, key=lambda p: p.metrics[metric])
+        if best.metrics[metric] > parent.metrics[metric] and best.id not in chosen:
+            chosen.append(best.id)
+    return chosen[:limit]
+
+strategy = PopulationStrategy(select_inspirations=specialists)
+```
+
+Pass the strategy to `run_evolution` as above. The hook runs in the controller
+and returns up to `limit` distinct IDs from the requested island, excluding
+the parent. It can return an empty list. The worker still omits programs
+already shown in the top or diverse sections. A zero limit skips the hook.
 
 ## Artifacts
 

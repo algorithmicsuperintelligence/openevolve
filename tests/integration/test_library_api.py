@@ -32,7 +32,9 @@ def _get_library_test_config(port: int = 8000) -> Config:
     base_url = f"http://localhost:{port}/v1"
     config.llm.api_base = base_url
     config.llm.timeout = 120
-    config.llm.retries = 0
+    # Retry transient optillm 500s (see get_integration_config in tests/test_utils.py)
+    config.llm.retries = 2
+    config.llm.retry_delay = 1
     # Bound generation length so the (non-stopping) dhara model does not ramble to
     # the 4096-token default on every call (see tests/test_utils.py for details).
     config.llm.max_tokens = 256
@@ -47,7 +49,8 @@ def _get_library_test_config(port: int = 8000) -> Config:
             weight=1.0,
             max_tokens=256,
             timeout=120,
-            retries=0,
+            retries=2,
+            retry_delay=1,
         )
     ]
     return config

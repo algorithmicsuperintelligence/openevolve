@@ -36,6 +36,18 @@ class TestProcessParallelFix(unittest.TestCase):
         # Mock evaluation file
         self.eval_file = "dummy_evaluator.py"
         
+    def test_inspiration_count_is_forwarded_to_the_target_island(self):
+        controller = ProcessParallelController(self.config, self.eval_file, self.database)
+        controller.executor = Mock()
+        self.config.prompt.num_diverse_programs = 2
+        for limit, expected in [(None, 2), (0, 0), (5, 5)]:
+            with self.subTest(limit=limit), patch.object(
+                self.database, "sample_from_island", wraps=self.database.sample_from_island
+            ) as sample:
+                self.config.prompt.num_inspirations = limit
+                controller._submit_iteration(iteration=1, island_id=3)
+                sample.assert_called_once_with(island_id=3, num_inspirations=expected)
+
     def test_submit_iteration_uses_sample_from_island(self):
         """Test that _submit_iteration uses the safe sample_from_island method"""
         

@@ -54,7 +54,7 @@ python evaluator.py initial_program.py  # Test evaluation
  Evaluating parameters: {'tile_size_m': 64, 'tile_size_n': 128, ...}
  Using pipeline: builtin.module(canonicalize,cse,linalg-fold-unit-extent-dims,...)
  Optimization succeeded (compile time: 0.123s)
- Result: error=15.234, speedup=1.18x, runtime=0.003421
+ Result: speedup=1.180x (target_miss=0.140), runtime=0.003421
  Target missed: 1.18x < 1.32x
 ```
 

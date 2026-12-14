@@ -86,6 +86,19 @@ class _WorkerTestBase(unittest.TestCase):
         return self.evaluator.evaluate_program.call_args.args[0]
 
 
+class TestWorkerPromptHistory(_WorkerTestBase):
+    def test_previous_attempts_are_independent_of_top_programs(self):
+        self.config.prompt.num_top_programs = 0
+        self.config.prompt.num_diverse_programs = 0
+        self.config.prompt.num_previous_attempts = 1
+        self._run(VALID_BLOCK)
+        prompt_args = self.sampler.build_prompt.call_args.kwargs
+        self.assertEqual(
+            [program["id"] for program in prompt_args["previous_programs"]], ["parent"]
+        )
+        self.assertEqual(prompt_args["top_programs"], [])
+
+
 class TestWorkerDiffFormatValidation(_WorkerTestBase):
     """Malformed SEARCH/REPLACE delimiters are rejected before evaluation"""
 

@@ -18,6 +18,7 @@ from openevolve.process_parallel import (
     _choose_evolution_mode,
     _prompt_template_key,
 )
+from openevolve.prompt.sampler import PromptSampler
 
 PARENT_CODE = "x = 1\ny = 1"
 DIFF_RESPONSE = "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"
@@ -172,17 +173,20 @@ class TestWorkerUsesChosenMode(unittest.TestCase):
     def _prompted_diff_based(self):
         return self.sampler.build_prompt.call_args.kwargs["diff_based_evolution"]
 
-    def test_both_modes_pass_the_selected_programs_recorded_parent_metrics(self):
-        parent_metrics = {"combined_score": 0.95}
-        self.snapshot["programs"]["parent"]["metadata"]["parent_metrics"] = parent_metrics
+    def test_both_modes_use_recorded_parent_fitness_independently_of_history(self):
+        program = self.snapshot["programs"]["parent"]
+        program["metadata"]["parent_metrics"] = {"combined_score": 0.95}
         for probability, response in ((0.0, DIFF_RESPONSE), (1.0, REWRITE_RESPONSE)):
-            with self.subTest(full_rewrite_probability=probability):
-                result = self._run(_config(full_rewrite_probability=probability), response)
-                self.assertIsNone(result.error)
-                self.assertEqual(
-                    self.sampler.build_prompt.call_args.kwargs["lineage_parent_metrics"],
-                    parent_metrics,
-                )
+            for attempts in (0, 1):
+                with self.subTest(probability=probability, attempts=attempts):
+                    config = _config(full_rewrite_probability=probability)
+                    config.prompt.num_previous_attempts = attempts
+                    self.sampler = PromptSampler(config.prompt)
+                    result = self._run(config, response)
+                    self.assertIsNone(result.error)
+                    prompt = result.prompt["user"]
+                    self.assertIn("Fitness declined: 0.9500 → 0.5000", prompt)
+                    self.assertEqual(prompt.count("### Attempt "), attempts)
 
     def test_full_rewrite_iteration(self):
         result = self._run(_config(full_rewrite_probability=1.0), REWRITE_RESPONSE)
