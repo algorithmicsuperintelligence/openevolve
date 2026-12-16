@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
-from openevolve.config import Config
+from openevolve.config import Config, validate_result_timeout
 from openevolve.database import Program, ProgramDatabase
 from openevolve.llm.ensemble import add_usage, take_usage
 from openevolve.selection import IslandSelectionContext, IslandSelector, IslandState
@@ -93,6 +93,74 @@ class SerializableResult:
 
 EVOLUTION_MODE_DIFF = "diff"
 EVOLUTION_MODE_FULL_REWRITE = "full_rewrite"
+
+# Grace period added to the derived result budget in run_evolution (issue
+# #676). Module-level so tests can patch it.
+RESULT_TIMEOUT_BUFFER_S = 30
+
+
+def _llm_model_result_budget(model, llm_cfg) -> float:
+    """Worst-case legitimate time for one LLM call on this model.
+
+    The retry loop in llm/openai.py makes ``retries + 1`` attempts, each
+    bounded by ``timeout`` (one asyncio.wait_for around the whole SDK call,
+    so SDK-internal retries consume that attempt's time), with ``retry_delay``
+    between attempts. Explicit zeros are preserved.
+    """
+    timeout = model.timeout if model.timeout is not None else llm_cfg.timeout
+    retries = model.retries if model.retries is not None else llm_cfg.retries
+    delay = model.retry_delay if model.retry_delay is not None else llm_cfg.retry_delay
+    timeout = float(timeout) if timeout else 0.0
+    retries = int(retries) if retries else 0
+    delay = float(delay) if delay else 0.0
+    return (retries + 1) * timeout + retries * delay
+
+
+def estimate_result_timeout(
+    config: Config, num_workers: int, num_islands: int, max_iterations: int
+) -> float:
+    """Watchdog estimate for the submission-to-result budget of one iteration.
+
+    A legitimate iteration can chain: one generation call (the ensemble samples
+    one positive-weight model per call, so the bound is the max over models), a
+    sequential LLM-judge pass when ``use_llm_feedback`` is enabled (every
+    positive-weight judge is awaited in turn, falling back to the generation
+    models when none are configured - mirroring LLMConfig), a second
+    generation call for the novelty check when it is enabled, and the
+    evaluator's own timeout. The initial batch can queue ``waves`` deep (see
+    the batching in run_evolution), and the first result of a wave may have to
+    wait out the previous wave.
+
+    This is an estimate, not a promise: custom clients, manual mode, embedding
+    requests and multi-stage cascades are outside it. Anything past it is
+    treated as a stalled worker, not a slow model.
+    """
+    llm = config.llm
+    gen_models = [m for m in llm.models if (m.weight or 0.0) > 0]
+    gen_budget = max((_llm_model_result_budget(m, llm) for m in gen_models), default=0.0)
+
+    feedback_budget = 0.0
+    if config.evaluator.use_llm_feedback:
+        judges = [m for m in llm.evaluator_models if (m.weight or 0.0) > 0]
+        if not judges:
+            judges = gen_models
+        feedback_budget = sum(_llm_model_result_budget(m, llm) for m in judges)
+
+    dbc = config.database
+    novelty_enabled = bool(dbc.embedding_model) and dbc.similarity_threshold > 0.0
+    novelty_budget = gen_budget if novelty_enabled else 0.0
+
+    iteration_budget = (
+        gen_budget + feedback_budget + novelty_budget + float(config.evaluator.timeout)
+    )
+
+    batch_size = min(num_workers * 2, max_iterations)
+    batch_per_island = max(1, batch_size // num_islands) if batch_size > 0 else 0
+    slots = min(max_iterations, batch_per_island * num_islands)
+    waves = max(1, math.ceil(slots / max(1, num_workers)))
+    queue_allowance = (waves - 1) * iteration_budget
+
+    return queue_allowance + iteration_budget + RESULT_TIMEOUT_BUFFER_S
 
 
 def _choose_evolution_mode(config: Config, iteration: int) -> str:
@@ -1005,11 +1073,43 @@ class ProcessParallelController:
 
         # Track pending futures by island to maintain distribution
         pending_futures: Dict[int, Future] = {}
+        # Result deadline (submission time + result budget) per pending
+        # iteration, enforced by the polling loop (issue #676).
+        future_deadlines: Dict[int, float] = {}
         island_pending: Dict[int, List[int]] = {i: [] for i in range(self.num_islands)}
         batch_size = min(self.num_workers * 2, max_iterations)
+        batch_per_island = max(1, batch_size // self.num_islands) if batch_size > 0 else 0
+
+        # Frozen for the whole run so logging stays consistent even if the
+        # config object is mutated mid-run.
+        if self.config.evaluator.result_timeout is not None:
+            # Re-validate at use: the config is mutable after construction,
+            # and a non-finite deadline would restore the original hang.
+            result_timeout_seconds = validate_result_timeout(self.config.evaluator.result_timeout)
+            result_timeout_source = "evaluator.result_timeout override"
+        else:
+            result_timeout_seconds = estimate_result_timeout(
+                self.config, self.num_workers, self.num_islands, max_iterations
+            )
+            if not math.isfinite(result_timeout_seconds):
+                raise ValueError(
+                    "derived result deadline is not finite; check evaluator.timeout "
+                    "and the llm timeout/retry settings"
+                )
+            result_timeout_source = "derived watchdog estimate"
+        logger.info(
+            f"Result deadline: {result_timeout_seconds:g}s per iteration "
+            f"({result_timeout_source})"
+        )
+
+        def _register(future: Optional[Future], iteration: int, island_id: int) -> None:
+            if future is None:
+                return
+            pending_futures[iteration] = future
+            island_pending[island_id].append(iteration)
+            future_deadlines[iteration] = time.monotonic() + result_timeout_seconds
 
         # Submit initial batch - distribute across islands
-        batch_per_island = max(1, batch_size // self.num_islands) if batch_size > 0 else 0
         current_iteration = start_iteration
 
         if self.island_selector is None:
@@ -1018,9 +1118,7 @@ class ProcessParallelController:
                 for _ in range(batch_per_island):
                     if current_iteration < total_iterations:
                         future = self._submit_iteration(current_iteration, island_id)
-                        if future:
-                            pending_futures[current_iteration] = future
-                            island_pending[island_id].append(current_iteration)
+                        _register(future, current_iteration, island_id)
                         current_iteration += 1
         else:
             # Keep the original initial batch size, but let the policy place each task.
@@ -1028,9 +1126,7 @@ class ProcessParallelController:
             for _ in range(initial_slots):
                 island_id = self._select_island(current_iteration, island_pending)
                 future = self._submit_iteration(current_iteration, island_id)
-                if future:
-                    pending_futures[current_iteration] = future
-                    island_pending[island_id].append(current_iteration)
+                _register(future, current_iteration, island_id)
                 current_iteration += 1
 
         next_iteration = current_iteration
@@ -1072,23 +1168,41 @@ class ProcessParallelController:
             and completed_iterations < max_iterations
             and not self.shutdown_event.is_set()
         ):
-            # Find completed futures
+            # Find the first actionable future in submission order: a completed
+            # one wins, otherwise a pending one past its result deadline (#676).
+            # Checking deadlines on every pass keeps an overdue future from
+            # being starved indefinitely by a stream of newer completions.
+            now = time.monotonic()
             completed_iteration = None
-            for iteration, future in list(pending_futures.items()):
-                if future.done():
+            result_timed_out = False
+            for iteration, pending_future in pending_futures.items():
+                if pending_future.done():
                     completed_iteration = iteration
+                    break
+                if now >= future_deadlines[iteration]:
+                    completed_iteration = iteration
+                    result_timed_out = True
                     break
 
             if completed_iteration is None:
                 await asyncio.sleep(0.01)
                 continue
 
-            # Process completed result
+            # Process completed (or expired) result
             future = pending_futures.pop(completed_iteration)
+            future_deadlines.pop(completed_iteration, None)
 
             try:
-                # Use evaluator timeout + buffer to gracefully handle stuck processes
-                timeout_seconds = self.config.evaluator.timeout + 30
+                # Enforce the frozen result deadline (issue #676)
+                timeout_seconds = result_timeout_seconds
+                if result_timed_out:
+                    # The result deadline passed while the worker was still
+                    # running (#676): route through the timeout handler so the
+                    # iteration is accounted, the failure is traced, and a
+                    # replacement can be submitted. future.cancel() cannot stop
+                    # a running worker; it only releases controller-side
+                    # tracking.
+                    raise FutureTimeoutError()
                 result = future.result(timeout=timeout_seconds)
 
                 token_str = ""
@@ -1388,13 +1502,16 @@ class ProcessParallelController:
             except FutureTimeoutError as e:
                 if getattr(e, "_openevolve_strategy_error", False):
                     raise
-                self.last_iteration_error = f"Iteration timed out after {timeout_seconds}s"
+                self.last_iteration_error = f"Iteration timed out after {timeout_seconds:g}s"
                 logger.error(
-                    f"⏰ Iteration {completed_iteration} timed out after {timeout_seconds}s "
-                    f"(evaluator timeout: {self.config.evaluator.timeout}s + 30s buffer). "
+                    f"⏰ Iteration {completed_iteration} timed out after "
+                    f"{timeout_seconds:g}s (result deadline: {result_timeout_source}). "
                     f"Canceling future and continuing with next iteration."
                 )
-                # Cancel the future to clean up the process
+                # Cancel the future to clean up the process. This is a no-op for
+                # a still-running worker (it keeps its pool slot until it exits
+                # or the pool is torn down); the point is to release
+                # controller-side tracking so evolution can continue.
                 future.cancel()
                 if self.evolution_tracer:
                     self.evolution_tracer.log_failure(
@@ -1424,9 +1541,8 @@ class ProcessParallelController:
                 if next_iteration < total_iterations and not self.shutdown_event.is_set():
                     island_id = self._select_island(next_iteration, island_pending)
                     future = self._submit_iteration(next_iteration, island_id)
+                    _register(future, next_iteration, island_id)
                     if future:
-                        pending_futures[next_iteration] = future
-                        island_pending[island_id].append(next_iteration)
                         next_iteration += 1
             else:
                 for island_id in range(self.num_islands):
@@ -1436,9 +1552,8 @@ class ProcessParallelController:
                         and not self.shutdown_event.is_set()
                     ):
                         future = self._submit_iteration(next_iteration, island_id)
+                        _register(future, next_iteration, island_id)
                         if future:
-                            pending_futures[next_iteration] = future
-                            island_pending[island_id].append(next_iteration)
                             next_iteration += 1
                             break  # Only submit one iteration per completion to maintain balance
 

@@ -3,6 +3,7 @@ Configuration handling for OpenEvolve
 """
 
 import logging
+import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
@@ -452,6 +453,32 @@ class EvaluatorConfig:
     # (only applied when its signature accepts them; see openevolve.evaluator).
     # Settable via YAML ('evaluator.evaluator_args') or the --evaluator-args CLI flag.
     evaluator_args: Optional[Dict[str, Any]] = None
+
+    # Optional override for the ProcessParallelController's submission-to-result
+    # deadline (seconds, positive and finite). Replaces the derived watchdog
+    # estimate entirely, including its queue allowance and buffer (issue #676).
+    # Appended last so existing positional EvaluatorConfig(...) calls keep
+    # their meaning.
+    result_timeout: Optional[float] = None
+
+    def __post_init__(self):
+        if self.result_timeout is not None:
+            validate_result_timeout(self.result_timeout)
+
+
+def validate_result_timeout(value) -> float:
+    """Validate an evaluator.result_timeout override (issue #676).
+
+    Rejects booleans, non-numbers, and non-finite or non-positive values.
+    Used both at EvaluatorConfig construction and when the controller freezes
+    the run budget, since the config is mutable after construction.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("evaluator.result_timeout must be a positive finite number of seconds")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("evaluator.result_timeout must be a positive finite number of seconds")
+    return value
 
 
 @dataclass
