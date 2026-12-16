@@ -74,7 +74,11 @@ for i in range(16):
     centers[i + 9] = [0.5 + 0.7 * np.cos(angle), 0.5 + 0.7 * np.sin(angle)]
 ```
 
-This approach yielded a sum of radii of approximately 0.959.
+The original run shown here started with a sum of radii of approximately 0.959764.
+The code above placed only 25 centers. After clipping, the uninitialized center
+coincided with an outer circle, giving both circles zero radius. The current
+`initial_program.py` places 17 circles on the outer ring, giving all 26 circles
+positive radii and a starting sum of approximately 0.979764.
 
 ![Initial Circle Packing](circle_packing_1.png)
 
