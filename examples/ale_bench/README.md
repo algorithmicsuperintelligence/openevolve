@@ -145,3 +145,17 @@ score of 50 was re-verified under it (33.7 s, all 50 cases ACCEPTED). The
 pilot's best score is not automatically reproducible under any harness:
 the winning program budgets its search by wall clock, so fixed seeds do not
 guarantee identical output or score.
+
+A second pilot against `ahc019` ("toy blocks from silhouettes" - a
+minimize-type problem scored as the sum of the judge's absolute scores
+over the 50 public cases, lower is better) validated the public-eval
+ranking path on a different problem class. The run-covering seed scores
+16,078,000,000,000; in the first two runs, all fully accepted candidates
+observed hit the 1e13 clamp and tied at 49.0000000000001, a real ranking
+bug (issue #667: the bound clamped those totals so evolution could not
+see cost improvements at all), fixed by #668. After the fix, a
+40-iteration run evolved a best total of **2,335,332,905,330 - 6.9x lower
+than the seed** - with all 50 cases ACCEPTED, by iteration 27, with
+observed per-case maxima of 4.81 s and 3 MiB. The winning program
+greedily partitions each silhouette-consistent volume into boxes and
+shares matching box shapes between the two objects.
