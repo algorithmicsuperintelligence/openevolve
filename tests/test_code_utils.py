@@ -42,10 +42,26 @@ class TestCodeUtils(unittest.TestCase):
             "import java_api",
             "from java import util",
             'import os\npackage = "demo"',
+            "class Demo(Base):\n    pass",
+            "from typing import List\nclass Demo:\n    items: List[int] = []",
         ]
         for source in sources:
             with self.subTest(source=source):
                 self.assertEqual(extract_code_language(source), "python")
+
+    def test_extract_code_language_javascript_modules_and_classes(self):
+        sources = [
+            'import { readFileSync } from "node:fs";\nfunction solve() { return 1; }',
+            "import fs from 'fs';\nconst data = fs.readFileSync('input.txt');",
+            "import * as path from 'path';\nconst p = path.join('a', 'b');",
+            "import './polyfill.js';\nconst x = 1;",
+            "export function solve(n) {\n  return n;\n}",
+            "class Solver {\n  run() { return 1; }\n}",
+            "class Fast extends Solver {\n  run() { return 2; }\n}",
+        ]
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(extract_code_language(source), "javascript")
 
     def test_extract_code_language_other_signatures(self):
         sources = [
