@@ -525,6 +525,11 @@ class Evaluator:
         # Retry logic for evaluation
         last_exception = None
         for attempt in range(self.config.max_retries + 1):
+            # Artifacts describe the attempt that produced the result. Without this, a
+            # retry that succeeds still reports the failed attempt's stderr/traceback.
+            if program_id:
+                self._pending_artifacts.pop(program_id, None)
+
             # Create a temporary file for the program
             with tempfile.NamedTemporaryFile(suffix=self.program_suffix, delete=False) as temp_file:
                 temp_file.write(program_code.encode("utf-8"))

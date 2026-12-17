@@ -6,7 +6,7 @@ import asyncio
 import os
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from openevolve.config import DatabaseConfig, EvaluatorConfig, PromptConfig
 from openevolve.database import Program, ProgramDatabase
@@ -209,6 +209,44 @@ def evaluate(program_path):
         # Should be None after retrieval
         second_retrieval = self.evaluator.get_pending_artifacts(program_id)
         self.assertIsNone(second_retrieval)
+
+    def test_successful_retry_drops_failed_attempt_artifacts(self):
+        """A retry that succeeds must not report the failed attempt's traceback"""
+        returns = {
+            "dict": "{'combined_score': 0.75}",
+            "EvaluationResult": (
+                "EvaluationResult(metrics={'combined_score': 0.75}, "
+                "artifacts={'stdout': 'all tests passed'})"
+            ),
+        }
+        expected_artifacts = {"dict": None, "EvaluationResult": {"stdout": "all tests passed"}}
+
+        for kind, returned in returns.items():
+            with self.subTest(returns=kind):
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+                    f.write(
+                        "from openevolve.evaluation_result import EvaluationResult\n"
+                        "calls = 0\n"
+                        "def evaluate(program_path):\n"
+                        "    global calls\n"
+                        "    calls += 1\n"
+                        "    if calls == 1:\n"
+                        "        raise RuntimeError('transient failure')\n"
+                        f"    return {returned}\n"
+                    )
+                self.addCleanup(os.unlink, f.name)
+                evaluator = Evaluator(
+                    EvaluatorConfig(cascade_evaluation=False, max_retries=1), f.name
+                )
+
+                # Skip the 1s back-off between attempts
+                with patch("openevolve.evaluator.asyncio.sleep", new=AsyncMock()):
+                    metrics = asyncio.run(evaluator.evaluate_program("x = 1", "retried"))
+
+                self.assertEqual(metrics, {"combined_score": 0.75})
+                self.assertEqual(
+                    evaluator.get_pending_artifacts("retried"), expected_artifacts[kind]
+                )
 
 
 class TestPromptArtifacts(unittest.TestCase):
