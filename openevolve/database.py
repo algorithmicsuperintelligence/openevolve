@@ -1045,14 +1045,6 @@ class ProgramDatabase:
         # Reconstruct island assignments from metadata
         self._reconstruct_islands(saved_islands)
 
-        # Ensure island_generations list has correct length
-        if len(self.island_generations) != len(self.islands):
-            self.island_generations = [0] * len(self.islands)
-
-        # Ensure island_best_programs list has correct length
-        if len(self.island_best_programs) != len(self.islands):
-            self.island_best_programs = [None] * len(self.islands)
-
         logger.info(f"Loaded database with {len(self.programs)} programs from {path}")
 
         # Log the reconstructed island status
@@ -1073,6 +1065,13 @@ class ProgramDatabase:
         self.island_feature_maps.extend(
             {} for _ in range(num_islands - len(self.island_feature_maps))
         )
+
+        # Keep the migration clock and elites of existing islands. Match the
+        # reconstructed population size before checking for stale elite IDs.
+        del self.island_generations[num_islands:]
+        del self.island_best_programs[num_islands:]
+        self.island_generations.extend([0] * (num_islands - len(self.island_generations)))
+        self.island_best_programs.extend([None] * (num_islands - len(self.island_best_programs)))
 
         missing_programs = []
         restored_programs = 0
