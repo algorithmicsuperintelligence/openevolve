@@ -383,6 +383,10 @@ class ProgramDatabase:
 
         # Track the last iteration number (for resuming)
         self.last_iteration: int = 0
+        self.token_usage = dict.fromkeys(
+            ("prompt_tokens", "completion_tokens", "total_tokens", "calls"), 0
+        )
+        self.legacy_token_usage = False
 
         # Initialize before loading so restored MAP-Elites scales are retained.
         self.feature_stats: Dict[str, Dict[str, Union[float, float, List[float]]]] = {}
@@ -977,6 +981,7 @@ class ProgramDatabase:
             "best_program_id": self.best_program_id,
             "island_best_programs": self.island_best_programs,
             "last_iteration": iteration or self.last_iteration,
+            "token_usage": self.token_usage,
             "current_island": self.current_island,
             "island_generations": self.island_generations,
             "last_migration_generation": self.last_migration_generation,
@@ -1005,6 +1010,16 @@ class ProgramDatabase:
         if os.path.exists(metadata_path):
             with open(metadata_path, "r") as f:
                 metadata = json.load(f)
+
+            self.legacy_token_usage = "token_usage" not in metadata
+            usage = metadata.get("token_usage", dict.fromkeys(self.token_usage, 0))
+            if not isinstance(usage, dict) or any(
+                type(usage.get(key)) is not int or usage[key] < 0 for key in self.token_usage
+            ):
+                raise ValueError(
+                    "Invalid checkpoint token_usage: expected non-negative integer counters"
+                )
+            self.token_usage = {key: usage[key] for key in self.token_usage}
 
             self.island_feature_maps = metadata.get(
                 "island_feature_maps", [{} for _ in range(self.config.num_islands)]

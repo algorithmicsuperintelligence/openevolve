@@ -64,6 +64,31 @@ program already appears among the top or diverse programs.
 For Gemini embeddings, set `GEMINI_API_KEY`. `GOOGLE_API_KEY` is also supported
 as a fallback. OpenEvolve uses Google's OpenAI-compatible endpoint automatically.
 
+## Run-level token budget
+
+Set `max_total_tokens` at the top level to a positive integer. Omit it or use
+`null` (the default) to run without a token limit.
+
+```yaml
+max_iterations: 1000
+max_total_tokens: 500000
+```
+
+The parallel controller stops submitting iterations when reported usage reaches
+the budget. It processes outstanding results under their usual deadlines, then
+saves a final checkpoint and logs any overshoot. This is a **soft limit**.
+Even a single response can exceed the remaining budget.
+
+The total includes reported generation, evaluator feedback and novelty checks
+during evolution, including usage returned with failed or rejected candidates.
+It excludes initial seed evaluation and calls for which no usage is returned.
+Keep an iteration limit in place if your provider omits usage.
+
+Checkpoints store cumulative usage even when the limit is disabled. For example,
+resuming with 480,000 tokens used leaves 20,000 under the limit above. If the
+checkpoint has already reached the limit, raise or remove it to continue.
+Older checkpoints without usage start at zero and log a warning when a limit is set.
+
 ## Command-Line Options
 
 ```bash

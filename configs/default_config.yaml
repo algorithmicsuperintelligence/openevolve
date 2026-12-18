@@ -4,6 +4,7 @@
 
 # General settings
 max_iterations: 100                  # Maximum number of evolution iterations
+max_total_tokens: null               # Soft run limit on reported tokens, including resumed usage
 checkpoint_interval: 10               # Save checkpoints every N iterations
 log_level: "INFO"                     # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
 log_dir: null                         # Custom directory for logs (default: output_dir/logs)

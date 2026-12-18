@@ -686,6 +686,13 @@ class OpenEvolve:
         if self.parallel_controller.shutdown_event.is_set():
             logger.info("Evolution stopped due to shutdown request")
             return
+        elif (
+            self.config.max_total_tokens is not None
+            and self.parallel_controller.token_budget_exhausted
+        ):
+            if self.parallel_controller.completed_iterations:
+                self._save_checkpoint(self.parallel_controller.last_processed_iteration)
+            return
         elif self.parallel_controller.early_stopping_triggered:
             logger.info("Evolution stopped due to early stopping - saving final checkpoint")
             # Continue to save final checkpoint for early stopping

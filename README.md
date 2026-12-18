@@ -170,6 +170,7 @@ Running Google's AlphaEvolve examples? See the [interoperability walkthrough](ex
 - [How It Works](docs/how-it-works.md): the evolution pipeline and its features
 - [LLM Providers](docs/llm-providers.md): provider setup and cost
 - [Configuration](docs/configuration.md): options, evaluator arguments, prompt templates, island and population strategies, artifacts, and the visualizer
+- [Run-level token budget](docs/configuration.md#run-level-token-budget) explains how to limit reported usage across checkpoints with `max_total_tokens`.
 - [System Messages](docs/system-messages.md): the guidance that matters most for good results
 - [Showcase](docs/showcase.md): worked before-and-after examples
 - [FAQ](docs/faq.md) and [Roadmap](docs/roadmap.md)
