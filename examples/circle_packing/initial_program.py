@@ -25,14 +25,16 @@ def construct_packing():
     centers[0] = [0.5, 0.5]
 
     # Place 8 circles around it in a ring
-    for i in range(8):
-        angle = 2 * np.pi * i / 8
+    inner_count = 8
+    for i in range(inner_count):
+        angle = 2 * np.pi * i / inner_count
         centers[i + 1] = [0.5 + 0.3 * np.cos(angle), 0.5 + 0.3 * np.sin(angle)]
 
-    # Place 16 more circles in an outer ring
-    for i in range(16):
-        angle = 2 * np.pi * i / 16
-        centers[i + 9] = [0.5 + 0.7 * np.cos(angle), 0.5 + 0.7 * np.sin(angle)]
+    # Distribute the remaining circles evenly around the outer ring
+    outer_ring = centers[1 + inner_count :]
+    for i in range(len(outer_ring)):
+        angle = 2 * np.pi * i / len(outer_ring)
+        outer_ring[i] = [0.5 + 0.7 * np.cos(angle), 0.5 + 0.7 * np.sin(angle)]
 
     # Additional positioning adjustment to make sure all circles
     # are inside the square and don't overlap
