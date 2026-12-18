@@ -377,6 +377,14 @@ _JS_MODULE_OR_CLASS = re.compile(
     re.MULTILINE,
 )
 
+# Rust functions, `pub` items, `use` paths and impl blocks, none of which start a
+# line in the other detected languages
+_RUST_SIGNATURE = re.compile(
+    r"^(module|(pub(\([^)]*\))?\s+)?fn\s|let mut\s|impl\b"
+    r"|pub(\([^)]*\))?\s+(struct|enum|trait|mod|const|static|type|use)\s|use\s+\w+::)",
+    re.MULTILINE,
+)
+
 
 def extract_code_language(code: str) -> str:
     """
@@ -401,12 +409,14 @@ def extract_code_language(code: str) -> str:
         return "java"
     elif re.search(r"^(#include|int main|void main)", code, re.MULTILINE):
         return "cpp"
+    # Rust items are checked before JavaScript, whose signature also matches a
+    # top-level Rust `const` or `let`.
+    elif _RUST_SIGNATURE.search(code):
+        return "rust"
     elif re.search(
         r"^(function|var|let|const|console\.log)", code, re.MULTILINE
     ) or _JS_MODULE_OR_CLASS.search(code):
         return "javascript"
-    elif re.search(r"^(module|fn|let mut|impl)", code, re.MULTILINE):
-        return "rust"
     elif re.search(r"^(SELECT|CREATE TABLE|INSERT INTO)", code, re.MULTILINE):
         return "sql"
 

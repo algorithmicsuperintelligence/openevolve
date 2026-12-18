@@ -75,6 +75,19 @@ class TestCodeUtils(unittest.TestCase):
             with self.subTest(language=language):
                 self.assertEqual(extract_code_language(source), language)
 
+    def test_extract_code_language_rust_items(self):
+        sources = [
+            "use std::cmp::Ordering;\nconst LIMIT: usize = 16;\nfn main() {}",
+            "static LIMIT: u32 = 10;\nlet mut x = 1;",
+            "use std::collections::HashMap;\n\npub fn solve(xs: &[i64]) -> i64 {\n    0\n}",
+            "pub(crate) fn helper() {}",
+            "pub struct Solver {\n    n: usize,\n}",
+            "impl Solver {}",
+        ]
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(extract_code_language(source), "rust")
+
     def test_parse_full_rewrite_line_endings(self):
         for newline in ("\n", "\r\n"):
             with self.subTest(newline=repr(newline)):
