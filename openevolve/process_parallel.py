@@ -458,6 +458,7 @@ def _run_iteration(
     evolution_mode: str,
 ) -> SerializableResult:
     """Run one iteration, prompting and parsing as `evolution_mode` says"""
+    token_usage = None
     diff_based = evolution_mode == EVOLUTION_MODE_DIFF
     try:
         # Lazy initialization
@@ -538,7 +539,6 @@ def _run_iteration(
 
         iteration_start = time.time()
         llm_response = None
-        token_usage = None
 
         def _reject(error: str) -> SerializableResult:
             """A failed iteration that still carries what the LLM was asked and answered"""
@@ -695,10 +695,14 @@ def _run_iteration(
             rejected.rejected_pre_eval = True
             return rejected
 
-        child_metrics = _run_worker_async(_worker_evaluator.evaluate_program(child_code, child_id))
-        # The evaluator's own LLM calls (use_llm_feedback) are part of this iteration's usage
-        evaluator_llm = getattr(_worker_evaluator, "llm_ensemble", None)
-        token_usage = add_usage(token_usage, take_usage(evaluator_llm))
+        try:
+            child_metrics = _run_worker_async(
+                _worker_evaluator.evaluate_program(child_code, child_id)
+            )
+        finally:
+            # Attribute feedback to this iteration even if evaluation raises.
+            evaluator_llm = getattr(_worker_evaluator, "llm_ensemble", None)
+            token_usage = add_usage(token_usage, take_usage(evaluator_llm))
 
         # Get artifacts
         artifacts = _worker_evaluator.get_pending_artifacts(child_id)
@@ -748,7 +752,7 @@ def _run_iteration(
 
     except Exception as e:
         logger.exception(f"Error in worker iteration {iteration}")
-        return SerializableResult(error=str(e), iteration=iteration)
+        return SerializableResult(error=str(e), iteration=iteration, token_usage=token_usage)
 
 
 def _wait_for_processes(processes: tuple[mp.Process, ...], timeout: float) -> list[mp.Process]:
@@ -874,6 +878,8 @@ class ProcessParallelController:
         self.early_stopping_triggered = False
 
         # Per-run outcome counters, reset by run_evolution (issue #288)
+        self.token_budget_exhausted = False
+        self.last_processed_iteration = 0
         self.completed_iterations = 0
         self.successful_iterations = 0
         self.length_rejected_iterations = 0
@@ -1038,6 +1044,9 @@ class ProcessParallelController:
         return int(island_id)
 
     def _checkpoint_if_due(self, iteration: int, callback=None, is_new_best: bool = False) -> None:
+        # Save the complete drained state once, even if the results arrive out of order.
+        if self.token_budget_exhausted:
+            return
         # Don't checkpoint at iteration 0 (that's just the initial program)
         if iteration <= 0:
             return
@@ -1063,6 +1072,16 @@ class ProcessParallelController:
         """Run evolution with process-based parallelism"""
         if not self.executor:
             raise RuntimeError("Process pool not started")
+
+        self.config.validate_token_budget()
+        limit = self.config.max_total_tokens
+        usage = self.database.token_usage
+        self.last_processed_iteration = start_iteration - 1
+        self.token_budget_exhausted = limit is not None and usage["total_tokens"] >= limit
+        if limit is not None:
+            if self.database.legacy_token_usage:
+                logger.warning("Checkpoint has no historical token usage. Counting from zero.")
+            logger.info("Token budget: %d of %d used", usage["total_tokens"], limit)
 
         total_iterations = start_iteration + max_iterations
 
@@ -1112,7 +1131,9 @@ class ProcessParallelController:
         # Submit initial batch - distribute across islands
         current_iteration = start_iteration
 
-        if self.island_selector is None:
+        if self.token_budget_exhausted:
+            logger.info("Token budget already exhausted. No iterations submitted.")
+        elif self.island_selector is None:
             # Preserve the original round-robin distribution by default.
             for island_id in range(self.num_islands):
                 for _ in range(batch_per_island):
@@ -1138,10 +1159,27 @@ class ProcessParallelController:
         pre_eval_rejected_iterations = 0
         self.length_rejected_iterations = 0
         self.last_iteration_error = None
-        total_prompt_tokens = 0
-        total_completion_tokens = 0
-        total_tokens = 0
-        total_llm_calls = 0
+        missing_usage = 0
+
+        def record_usage(reported):
+            if not isinstance(reported, dict) or not reported:
+                return
+            for key in usage:
+                count = reported.get(key, 1 if key == "calls" else 0)
+                if type(count) is int and count >= 0:
+                    usage[key] += count
+            if (
+                limit is not None
+                and not self.token_budget_exhausted
+                and usage["total_tokens"] >= limit
+            ):
+                self.token_budget_exhausted = True
+                logger.info(
+                    "Token budget reached (%d/%d). Draining %d outstanding iterations.",
+                    usage["total_tokens"],
+                    limit,
+                    len(pending_futures),
+                )
 
         # Early stopping tracking
         early_stopping_enabled = self.config.early_stopping_patience is not None
@@ -1189,9 +1227,11 @@ class ProcessParallelController:
                 continue
 
             # Process completed (or expired) result
+            self.last_processed_iteration = max(self.last_processed_iteration, completed_iteration)
             future = pending_futures.pop(completed_iteration)
             future_deadlines.pop(completed_iteration, None)
 
+            reported_total = None
             try:
                 # Enforce the frozen result deadline (issue #676)
                 timeout_seconds = result_timeout_seconds
@@ -1205,15 +1245,13 @@ class ProcessParallelController:
                     raise FutureTimeoutError()
                 result = future.result(timeout=timeout_seconds)
 
+                record_usage(result.token_usage)
                 token_str = ""
                 if isinstance(result.token_usage, dict):
+                    reported_total = result.token_usage.get("total_tokens")
                     pt = result.token_usage.get("prompt_tokens", 0)
                     ct = result.token_usage.get("completion_tokens", 0)
                     tt = result.token_usage.get("total_tokens", 0)
-                    total_prompt_tokens += pt
-                    total_completion_tokens += ct
-                    total_tokens += tt
-                    total_llm_calls += result.token_usage.get("calls", 1)
                     token_str = f" | tokens: {tt} (prompt: {pt}, completion: {ct})"
 
                 pre_rejected = getattr(result, "rejected_pre_eval", False)
@@ -1255,18 +1293,15 @@ class ProcessParallelController:
                     # Add to database with explicit target_island to ensure proper island placement
                     # This fixes issue #391: children should go to the target island, not inherit
                     # from the parent (which may be from a different island due to fallback sampling)
-                    admitted_id = self.database.add(
-                        child_program,
-                        iteration=completed_iteration,
-                        target_island=result.target_island,
-                    )
-                    # The novelty judge calls its LLM inside add(), in this process
-                    novelty_usage = take_usage(getattr(self.database, "novelty_llm", None))
-                    if novelty_usage:
-                        total_prompt_tokens += novelty_usage["prompt_tokens"]
-                        total_completion_tokens += novelty_usage["completion_tokens"]
-                        total_tokens += novelty_usage["total_tokens"]
-                        total_llm_calls += novelty_usage["calls"]
+                    try:
+                        admitted_id = self.database.add(
+                            child_program,
+                            iteration=completed_iteration,
+                            target_island=result.target_island,
+                        )
+                    finally:
+                        # The novelty judge calls its LLM inside add(), in this process.
+                        record_usage(take_usage(getattr(self.database, "novelty_llm", None)))
                     if admitted_id is None:
                         raise _CandidateRejected(child_program.id)
 
@@ -1379,7 +1414,8 @@ class ProcessParallelController:
                     # (avoid treating boolean flags like True as 1.0, NaN, or failed/timed-out
                     # evaluations as meeting targets).
                     if (
-                        target_score is not None
+                        not self.token_budget_exhausted
+                        and target_score is not None
                         and child_program.metrics
                         and not _is_failed_program_metrics(child_program.metrics)
                     ):
@@ -1397,7 +1433,11 @@ class ProcessParallelController:
                             break
 
                     # Check early stopping
-                    if early_stopping_enabled and child_program.metrics:
+                    if (
+                        not self.token_budget_exhausted
+                        and early_stopping_enabled
+                        and child_program.metrics
+                    ):
                         if _is_failed_program_metrics(child_program.metrics):
                             # Failed or timed-out evaluations carry no score. Letting them
                             # into the counter below would poison the best-score baseline
@@ -1526,6 +1566,9 @@ class ProcessParallelController:
                     self.evolution_tracer.log_failure(
                         iteration=completed_iteration, error=self.last_iteration_error
                     )
+            finally:
+                if type(reported_total) is not int or reported_total < 0:
+                    missing_usage += 1
 
             completed_iterations += 1
 
@@ -1534,6 +1577,9 @@ class ProcessParallelController:
                 if completed_iteration in iteration_list:
                     iteration_list.remove(completed_iteration)
                     break
+
+            if self.token_budget_exhausted:
+                continue
 
             # Submit one replacement task per completion. Custom policies control
             # placement; the default path retains the original balancing logic.
@@ -1564,7 +1610,14 @@ class ProcessParallelController:
                 future.cancel()
 
         # Log completion reason
-        if self.early_stopping_triggered:
+        if self.token_budget_exhausted and not self.shutdown_event.is_set():
+            logger.info(
+                "Evolution stopped at token budget: %d/%d tokens, overshoot=%d",
+                usage["total_tokens"],
+                limit,
+                usage["total_tokens"] - limit,
+            )
+        elif self.early_stopping_triggered:
             logger.info("✅ Evolution completed - Early stopping triggered due to convergence")
         elif self.shutdown_event.is_set():
             logger.info("✅ Evolution completed - Shutdown requested")
@@ -1599,11 +1652,16 @@ class ProcessParallelController:
                 f"Last error: {self.last_iteration_error}"
             )
 
-        if total_llm_calls > 0:
+        if limit is not None and missing_usage:
+            logger.warning(
+                "Missing token totals for %d iteration(s). Usage may be incomplete.",
+                missing_usage,
+            )
+        if usage["calls"]:
             logger.info(
-                f"📊 Total LLM Token Usage ({total_llm_calls} calls): "
-                f"total_tokens={total_tokens} "
-                f"(prompt_tokens={total_prompt_tokens}, completion_tokens={total_completion_tokens})"
+                "📊 Total LLM Token Usage (%(calls)d calls): total_tokens=%(total_tokens)d "
+                "(prompt_tokens=%(prompt_tokens)d, completion_tokens=%(completion_tokens)d)",
+                usage,
             )
 
         if pre_eval_rejected_iterations > 0:

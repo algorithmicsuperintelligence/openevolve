@@ -538,6 +538,15 @@ class Config:
 
     # Parallel controller settings
     max_tasks_per_child: Optional[int] = None
+    max_total_tokens: Optional[int] = None
+
+    def __post_init__(self):
+        self.validate_token_budget()
+
+    def validate_token_budget(self) -> None:
+        limit = self.max_total_tokens
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("max_total_tokens must be a positive integer or null")
 
     @classmethod
     def from_yaml(cls, path: Union[str, Path]) -> "Config":
