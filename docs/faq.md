@@ -21,7 +21,7 @@ See [Cost Estimation](llm-providers.md#cost-estimation) for detailed pricing inf
 **Yes!** OpenEvolve supports any OpenAI-compatible API:
 
 - **Commercial**: OpenAI, Google, Cohere
-- **Local**: Ollama, vLLM, LM Studio, text-generation-webui
+- **Local**: Ollama, vLLM, LM Studio, Rapid-MLX (Apple Silicon), text-generation-webui
 - **Advanced**: OptiLLM for routing and test-time compute
 
 Just set the `api_base` in your config to point to your endpoint.
