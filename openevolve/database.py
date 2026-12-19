@@ -2125,11 +2125,11 @@ class ProgramDatabase:
                 elite_ids.update(island_map.values())
             non_elite = sorted(
                 [p for p in all_programs if p.id not in elite_ids and p.id not in protected_ids],
-                key=lambda p: get_fitness_score(p.metrics, self.config.feature_dimensions),
+                key=self._program_rank_key,
             )
             elite = sorted(
                 [p for p in all_programs if p.id in elite_ids and p.id not in protected_ids],
-                key=lambda p: get_fitness_score(p.metrics, self.config.feature_dimensions),
+                key=self._program_rank_key,
             )
             programs_to_remove = non_elite[:num_to_remove]
             if len(programs_to_remove) < num_to_remove:
@@ -2252,11 +2252,7 @@ class ProgramDatabase:
             if not island_programs:
                 continue
 
-            # Sort by fitness (using combined_score or average metrics)
-            island_programs.sort(
-                key=lambda p: get_fitness_score(p.metrics, self.config.feature_dimensions),
-                reverse=True,
-            )
+            island_programs.sort(key=self._program_rank_key, reverse=True)
 
             # Select top programs for migration
             num_to_migrate = max(1, int(len(island_programs) * self.migration_rate))
@@ -2389,13 +2385,7 @@ class ProgramDatabase:
                         self.programs[pid] for pid in self.islands[i] if pid in self.programs
                     ]
                     if island_programs:
-                        # Sort by fitness and update
-                        best_program = max(
-                            island_programs,
-                            key=lambda p: get_fitness_score(
-                                p.metrics, self.config.feature_dimensions
-                            ),
-                        )
+                        best_program = max(island_programs, key=self._program_rank_key)
                         self.island_best_programs[i] = best_program.id
                         logger.debug(f"Recalculated island {i} best program: {best_program.id}")
 
