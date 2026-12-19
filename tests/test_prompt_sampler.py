@@ -10,6 +10,7 @@ from pathlib import Path
 
 from openevolve.config import Config
 from openevolve.prompt.sampler import PromptSampler
+from openevolve.prompt.templates import DEFAULT_TEMPLATES
 
 
 class TestPromptSampler(unittest.TestCase):
@@ -179,6 +180,22 @@ class TestPromptSampler(unittest.TestCase):
 
         self.assertIn("Key features: Observed: score (0.0000)", prompt["user"])
         self.assertNotIn("Metric: score", prompt["user"])
+
+    def test_evaluation_template_shows_numeric_scalar_scores(self):
+        """Bracketed placeholders like [score] make small judges answer with arrays."""
+        templates = {
+            "prompts/defaults/evaluation.txt": self.prompt_sampler.template_manager.get_template(
+                "evaluation"
+            ),
+            "templates.EVALUATION_TEMPLATE": DEFAULT_TEMPLATES["evaluation"],
+        }
+        for source, template in templates.items():
+            with self.subTest(source=source):
+                rendered = template.format(current_program="x = 1")
+                self.assertNotIn("[score]", rendered)
+                example = json.loads(rendered[rendered.rindex("{") : rendered.rindex("}") + 1])
+                for metric in ("readability", "maintainability", "efficiency"):
+                    self.assertIs(type(example[metric]), float)
 
 
 if __name__ == "__main__":
