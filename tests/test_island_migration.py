@@ -129,6 +129,30 @@ class TestIslandMigration(unittest.TestCase):
             scores = sorted(self.db.programs[pid].metrics["score"] for pid in island)
             self.assertEqual(scores, [0.3, 0.5, 0.9])
 
+    def test_migration_prefers_valid_negative_score_over_timeout(self):
+        valid = self._create_test_program("valid", -5.0, 0)
+        timed_out = self._create_test_program("timeout", 0.0, 0)
+        timed_out.metrics["timeout"] = True
+        self.db.add(valid, target_island=0)
+        self.db.add(timed_out, target_island=0)
+
+        self.db.migrate_programs()
+
+        for island in self.db.islands[1:]:
+            self.assertEqual([self.db.programs[pid].parent_id for pid in island], [valid.id])
+
+    def test_stale_island_best_recovery_uses_valid_score(self):
+        valid = self._create_test_program("valid", -5.0, 0)
+        failed = self._create_test_program("failed", 0.0, 0)
+        failed.metrics["error"] = "evaluation failed"
+        self.db.add(valid, target_island=0)
+        self.db.add(failed, target_island=0)
+        self.db.island_best_programs[0] = "deleted"
+
+        self.db._cleanup_stale_island_bests()
+
+        self.assertEqual(self.db.island_best_programs[0], valid.id)
+
     def test_migration_rate_respected(self):
         """Test that migration rate is properly applied"""
         # Add multiple programs to island 0

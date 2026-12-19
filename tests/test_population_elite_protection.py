@@ -47,6 +47,18 @@ class TestPopulationEliteProtection(unittest.TestCase):
             db.island_feature_maps[island][cell_key] = pid
         return prog
 
+    def test_failed_program_evicted_first_within_each_tier(self):
+        for elite in (False, True):
+            with self.subTest(elite=elite):
+                db = self._make_db(population_size=1)
+                self._add_raw(db, "valid", fitness=-5.0, cell_key="0" if elite else None)
+                failed = self._add_raw(db, "failed", fitness=0.0, cell_key="1" if elite else None)
+                failed.metrics["timeout"] = True
+
+                db._enforce_population_limit()
+
+                self.assertEqual(set(db.programs), {"valid"})
+
     def test_homeless_removed_before_low_scoring_elite(self):
         """A low-scoring cell owner must survive over higher-scoring homeless programs."""
         db = self._make_db(population_size=2)
