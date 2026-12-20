@@ -36,7 +36,7 @@ from openevolve.utils.metrics_utils import get_fitness_score, safe_numeric_avera
 logger = logging.getLogger(__name__)
 
 # Where an LLM call is made, and so which counter its usage goes into
-TOKEN_USAGE_SOURCES = ("proposal", "evaluator", "novelty")
+USAGE_SOURCES = ("proposal", "evaluator", "novelty")
 
 
 @contextmanager
@@ -390,10 +390,10 @@ class ProgramDatabase:
             ("prompt_tokens", "completion_tokens", "total_tokens", "calls"), 0
         )
         self.legacy_token_usage = False
-        # Part of `token_usage` by TOKEN_USAGE_SOURCES. The rest is usage no call site tagged,
+        # Part of `token_usage` by USAGE_SOURCES. The rest is usage no call site tagged,
         # including usage restored from a checkpoint saved before the split.
         self.token_usage_by_source = {
-            source: dict.fromkeys(self.token_usage, 0) for source in TOKEN_USAGE_SOURCES
+            source: dict.fromkeys(self.token_usage, 0) for source in USAGE_SOURCES
         }
 
         # Initialize before loading so restored MAP-Elites scales are retained.
@@ -1032,7 +1032,7 @@ class ProgramDatabase:
 
             by_source = metadata.get("token_usage_by_source", {})
             restored = {}
-            for source in TOKEN_USAGE_SOURCES:
+            for source in USAGE_SOURCES:
                 part = (
                     by_source.get(source, dict.fromkeys(self.token_usage, 0))
                     if isinstance(by_source, dict)

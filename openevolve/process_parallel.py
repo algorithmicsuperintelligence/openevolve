@@ -83,7 +83,7 @@ class SerializableResult:
     error: Optional[str] = None
     target_island: Optional[int] = None  # Island where child should be placed
     token_usage: Optional[Dict[str, Any]] = None
-    # The part of `token_usage` that each call site reports, keyed by TOKEN_USAGE_SOURCES
+    # The part of `token_usage` that each call site reports, keyed by USAGE_SOURCES
     usage_by_source: Optional[Dict[str, Dict[str, Any]]] = None
     # "diff" or "full_rewrite": the mode this iteration prompted and parsed with
     evolution_mode: Optional[str] = None
