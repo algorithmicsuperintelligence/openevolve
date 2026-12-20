@@ -272,6 +272,27 @@ class TestProgramDatabase(unittest.TestCase):
         self.db.add(program2)
         self.assertEqual(self.db.best_program_id, "best_test2")  # Should update to better program
 
+    def test_best_program_tracking_with_non_numeric_combined_score(self):
+        """A new best is added normally when either combined_score is not a number"""
+        cases = [
+            ({"combined_score": None, "error": "ValueError"}, {"combined_score": 0.5}),
+            (
+                {"combined_score": 0.0, "error": "ValueError"},
+                {"combined_score": None, "score": 0.5},
+            ),
+        ]
+        for old_metrics, new_metrics in cases:
+            with self.subTest(old_metrics=old_metrics, new_metrics=new_metrics):
+                config = Config()
+                config.database.num_islands = 1
+                db = ProgramDatabase(config.database)
+                db.add(Program(id="old", code="def f(): raise ValueError", metrics=old_metrics))
+
+                db.add(Program(id="new", code="def f(): return 1", metrics=new_metrics))
+
+                self.assertEqual(db.best_program_id, "new")
+                self.assertEqual(db.island_best_programs[0], "new")
+
     def test_population_limit_enforcement(self):
         """Test population size limit enforcement"""
         # Set small population limit

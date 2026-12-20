@@ -68,6 +68,11 @@ def _safe_avg_metrics(metrics: Dict[str, Any]) -> float:
     return sum(numeric_values) / max(1, len(numeric_values)) if numeric_values else 0.0
 
 
+def _is_number(value: Any) -> bool:
+    """True for an int or float; a bool flag, None or a string is not a score"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _copy_field_value(value: Any) -> Any:
     """
     Produce the same value dataclasses.asdict() would produce for one field.
@@ -1526,9 +1531,9 @@ class ProgramDatabase:
             self.best_program_id = program.id
 
             # Log the change
-            if "combined_score" in program.metrics and "combined_score" in current_best.metrics:
-                old_score = current_best.metrics["combined_score"]
-                new_score = program.metrics["combined_score"]
+            old_score = current_best.metrics.get("combined_score")
+            new_score = program.metrics.get("combined_score")
+            if _is_number(old_score) and _is_number(new_score):
                 score_diff = new_score - old_score
                 logger.info(
                     f"New best program {program.id} replaces {old_id} (combined_score: {old_score:.4f} → {new_score:.4f}, +{score_diff:.4f})"
@@ -1572,12 +1577,9 @@ class ProgramDatabase:
             self.island_best_programs[island_idx] = program.id
 
             # Log the change
-            if (
-                "combined_score" in program.metrics
-                and "combined_score" in current_island_best.metrics
-            ):
-                old_score = current_island_best.metrics["combined_score"]
-                new_score = program.metrics["combined_score"]
+            old_score = current_island_best.metrics.get("combined_score")
+            new_score = program.metrics.get("combined_score")
+            if _is_number(old_score) and _is_number(new_score):
                 score_diff = new_score - old_score
                 logger.debug(
                     f"Island {island_idx}: New best program {program.id} replaces {old_id} "
