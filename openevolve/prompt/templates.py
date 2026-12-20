@@ -148,11 +148,12 @@ Code to evaluate:
 {current_program}
 ```
 
-Return your evaluation as a JSON object with the following format:
+Return your evaluation as a JSON object in the following format, giving each score as a
+single number between 0.0 and 1.0 (not a list or a string):
 {{
-    "readability": [score],
-    "maintainability": [score],
-    "efficiency": [score],
+    "readability": 0.0,
+    "maintainability": 0.0,
+    "efficiency": 0.0,
     "reasoning": "[brief explanation of scores]"
 }}
 """
