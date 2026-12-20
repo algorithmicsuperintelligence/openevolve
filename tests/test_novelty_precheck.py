@@ -316,6 +316,47 @@ class TestWorkerIterationSkipsEvaluation(unittest.TestCase):
         self.assertEqual(child["embedding"], [0.0, 1.0])
         self.assertTrue(child["metadata"].get("_novelty_prechecked"))
 
+    def test_each_call_site_reports_its_own_usage(self):
+        def usage(tokens):
+            return {
+                "prompt_tokens": tokens,
+                "completion_tokens": 0,
+                "total_tokens": tokens,
+                "calls": 1,
+            }
+
+        class UsageJudge(_Judge):
+            def take_usage(self):
+                return usage(5)
+
+        evaluator = self._Evaluator(reject=False)
+        evaluator.llm_ensemble = MagicMock(take_usage=MagicMock(return_value=usage(7)))
+        pp._worker_evaluator = evaluator
+        # Same direction as the seed, so the judge runs and calls it novel.
+        client = MagicMock(get_embedding=MagicMock(return_value=[1.0, 0.0]))
+        judge = UsageJudge("NOVEL")
+        pp._get_worker_novelty_components = lambda: (client, judge)
+
+        seed = Program(
+            id="seed", code="x = 0", embedding=[1.0, 0.0], metrics={"combined_score": 0.1}
+        )
+        snapshot = {
+            "programs": {"seed": seed.to_dict()},
+            "islands": [{"seed"}],
+            "current_island": 0,
+            "sampling_island": 0,
+            "artifacts": {},
+            "feature_dimensions": [],
+        }
+        result = pp._run_iteration(0, snapshot, "seed", [], pp.EVOLUTION_MODE_FULL_REWRITE)
+
+        self.assertIsNone(result.error)
+        self.assertEqual(judge.calls, 1)
+        tokens = {name: part["total_tokens"] for name, part in result.usage_by_source.items()}
+        self.assertEqual(tokens, {"proposal": 2, "novelty": 5, "evaluator": 7})
+        self.assertEqual(result.token_usage["total_tokens"], sum(tokens.values()))
+        self.assertEqual(result.token_usage["calls"], 3)
+
 
 class TestWorkerConfigCarriesEmbeddingSettings(unittest.TestCase):
     """The worker must receive the embedding config, or the pre-check silently no-ops."""

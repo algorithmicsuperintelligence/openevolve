@@ -83,6 +83,8 @@ class SerializableResult:
     error: Optional[str] = None
     target_island: Optional[int] = None  # Island where child should be placed
     token_usage: Optional[Dict[str, Any]] = None
+    # The part of `token_usage` that each call site reports, keyed by TOKEN_USAGE_SOURCES
+    usage_by_source: Optional[Dict[str, Dict[str, Any]]] = None
     # "diff" or "full_rewrite": the mode this iteration prompted and parsed with
     evolution_mode: Optional[str] = None
     # True when the candidate was rejected by the pre-evaluation novelty check.
@@ -395,11 +397,13 @@ def _precheck_novelty(
     island_idx: int,
     db_snapshot: Dict[str, Any],
     token_usage: Optional[Dict[str, Any]],
+    usage_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
 ):
     """Run the database's novelty rule before the expensive evaluation.
 
     Returns ``(is_novel, embedding, checked, token_usage)``. ``checked`` is False
     when novelty checking is disabled, in which case the caller evaluates normally.
+    The judge's own usage is also stored in `usage_by_source["novelty"]`.
     """
     embedding_client, novelty_llm = _get_worker_novelty_components()
     if embedding_client is None:
@@ -430,7 +434,11 @@ def _precheck_novelty(
     if novelty_llm is not None:
         from openevolve.llm.ensemble import add_usage, take_usage
 
-        token_usage = add_usage(token_usage, take_usage(novelty_llm))
+        novelty_usage = take_usage(novelty_llm)
+        token_usage = add_usage(token_usage, novelty_usage)
+        counted = add_usage(None, novelty_usage)
+        if usage_by_source is not None and counted:
+            usage_by_source["novelty"] = counted
 
     return is_novel, embd, True, token_usage
 
@@ -459,6 +467,7 @@ def _run_iteration(
 ) -> SerializableResult:
     """Run one iteration, prompting and parsing as `evolution_mode` says"""
     token_usage = None
+    usage_by_source: Dict[str, Dict[str, Any]] = {}
     diff_based = evolution_mode == EVOLUTION_MODE_DIFF
     try:
         # Lazy initialization
@@ -548,6 +557,7 @@ def _run_iteration(
                 error=error,
                 iteration=iteration,
                 token_usage=token_usage,
+                usage_by_source=usage_by_source,
                 prompt=prompt,
                 llm_response=llm_response,
                 parent_id=parent.id,
@@ -563,6 +573,8 @@ def _run_iteration(
                 )
             )
             token_usage = getattr(_worker_llm_ensemble, "last_usage", None)
+            if token_usage:
+                usage_by_source["proposal"] = token_usage
         except Exception as e:
             logger.error(f"LLM generation failed: {e}")
             return _reject(error=f"LLM generation failed: {str(e)}")
@@ -688,7 +700,7 @@ def _run_iteration(
         if precheck_island is None:
             precheck_island = parent_island
         is_novel, novelty_embedding, novelty_checked, token_usage = _precheck_novelty(
-            child_code, child_id, precheck_island, db_snapshot, token_usage
+            child_code, child_id, precheck_island, db_snapshot, token_usage, usage_by_source
         )
         if not is_novel:
             rejected = _reject(error="Candidate rejected by pre-evaluation novelty check")
@@ -701,8 +713,11 @@ def _run_iteration(
             )
         finally:
             # Attribute feedback to this iteration even if evaluation raises.
-            evaluator_llm = getattr(_worker_evaluator, "llm_ensemble", None)
-            token_usage = add_usage(token_usage, take_usage(evaluator_llm))
+            evaluator_usage = take_usage(getattr(_worker_evaluator, "llm_ensemble", None))
+            token_usage = add_usage(token_usage, evaluator_usage)
+            counted = add_usage(None, evaluator_usage)
+            if counted:
+                usage_by_source["evaluator"] = counted
 
         # Get artifacts
         artifacts = _worker_evaluator.get_pending_artifacts(child_id)
@@ -748,11 +763,17 @@ def _run_iteration(
             iteration=iteration,
             target_island=target_island,
             token_usage=token_usage,
+            usage_by_source=usage_by_source,
         )
 
     except Exception as e:
         logger.exception(f"Error in worker iteration {iteration}")
-        return SerializableResult(error=str(e), iteration=iteration, token_usage=token_usage)
+        return SerializableResult(
+            error=str(e),
+            iteration=iteration,
+            token_usage=token_usage,
+            usage_by_source=usage_by_source,
+        )
 
 
 def _wait_for_processes(processes: tuple[mp.Process, ...], timeout: float) -> list[mp.Process]:
@@ -1076,6 +1097,7 @@ class ProcessParallelController:
         self.config.validate_token_budget()
         limit = self.config.max_total_tokens
         usage = self.database.token_usage
+        usage_by_source = self.database.token_usage_by_source
         self.last_processed_iteration = start_iteration - 1
         self.token_budget_exhausted = limit is not None and usage["total_tokens"] >= limit
         if limit is not None:
@@ -1161,13 +1183,15 @@ class ProcessParallelController:
         self.last_iteration_error = None
         missing_usage = 0
 
-        def record_usage(reported):
-            if not isinstance(reported, dict) or not reported:
+        def record_usage(reported, source=None):
+            """Add `reported` to the run total, or to one source's counters when given"""
+            target = usage if source is None else usage_by_source.get(source)
+            if not isinstance(reported, dict) or not reported or target is None:
                 return
             for key in usage:
                 count = reported.get(key, 1 if key == "calls" else 0)
                 if type(count) is int and count >= 0:
-                    usage[key] += count
+                    target[key] += count
             if (
                 limit is not None
                 and not self.token_budget_exhausted
@@ -1246,6 +1270,8 @@ class ProcessParallelController:
                 result = future.result(timeout=timeout_seconds)
 
                 record_usage(result.token_usage)
+                for source, part in (result.usage_by_source or {}).items():
+                    record_usage(part, source)
                 token_str = ""
                 if isinstance(result.token_usage, dict):
                     reported_total = result.token_usage.get("total_tokens")
@@ -1301,7 +1327,9 @@ class ProcessParallelController:
                         )
                     finally:
                         # The novelty judge calls its LLM inside add(), in this process.
-                        record_usage(take_usage(getattr(self.database, "novelty_llm", None)))
+                        novelty_usage = take_usage(getattr(self.database, "novelty_llm", None))
+                        record_usage(novelty_usage)
+                        record_usage(novelty_usage, "novelty")
                     if admitted_id is None:
                         raise _CandidateRejected(child_program.id)
 
@@ -1663,6 +1691,15 @@ class ProcessParallelController:
                 "(prompt_tokens=%(prompt_tokens)d, completion_tokens=%(completion_tokens)d)",
                 usage,
             )
+            by_source = {name: part["total_tokens"] for name, part in usage_by_source.items()}
+            # Usage that no call site tagged, or that a checkpoint saved before the split holds
+            by_source["other"] = usage["total_tokens"] - sum(by_source.values())
+            logger.info(
+                "📊 Tokens by source: %s",
+                ", ".join(f"{name}={tokens}" for name, tokens in by_source.items()),
+            )
+            if by_source["other"] < 0:
+                logger.warning("Per-source token usage exceeds the run total. Counters are wrong.")
 
         if pre_eval_rejected_iterations > 0:
             logger.info(
