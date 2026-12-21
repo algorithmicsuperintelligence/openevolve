@@ -4,6 +4,7 @@
 
 # General settings
 max_iterations: 100                  # Maximum number of evolution iterations
+max_total_tokens: null               # Soft run limit on reported tokens, including resumed usage
 checkpoint_interval: 10               # Save checkpoints every N iterations
 log_level: "INFO"                     # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
 log_dir: null                         # Custom directory for logs (default: output_dir/logs)
@@ -66,6 +67,8 @@ prompt:
   # Number of examples to include in the prompt
   num_top_programs: 3                 # Number of top-performing programs to include
   num_diverse_programs: 2             # Number of diverse programs to include
+  num_previous_attempts: null         # By default, show up to 3 attempts from the top programs
+  num_inspirations: null              # By default, sample num_diverse_programs inspirations
 
   # Template stochasticity
   use_template_stochasticity: true    # Use random variations in templates for diversity
@@ -175,6 +178,10 @@ evaluator:
   # LLM-based feedback (experimental)
   use_llm_feedback: false             # Use LLM to evaluate code quality
   llm_feedback_weight: 0.1            # Weight for LLM feedback in final score
+  llm_score_bounds: null              # [low, high]: discard judge scores outside this range.
+                                      # null = [0.0, 1.0] with the built-in evaluation template,
+                                      # unbounded with a custom one; [-.inf, .inf] disables it
+  llm_feedback_strip_comments: false  # Strip comments/docstrings from Python code before judging
 
 # Evolution trace configuration
 # Logs detailed traces of program evolution for RL training and analysis

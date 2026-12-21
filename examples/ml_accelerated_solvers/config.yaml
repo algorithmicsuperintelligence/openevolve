@@ -1,0 +1,70 @@
+# OpenEvolve configuration for the ML-accelerated Krylov solvers example (issue #190).
+# Fitness is the geometric-mean matvec-count speedup over the unpreconditioned
+# baseline; the seed program scores exactly 1.0.
+max_iterations: 100
+checkpoint_interval: 10
+random_seed: 42
+
+llm:
+  primary_model: "gemini-2.5-flash-lite"
+  # primary_model: "gpt-5-mini"
+  primary_model_weight: 0.8
+  secondary_model: "gemini-2.5-flash"
+  # secondary_model: "gpt-5-nano"
+  secondary_model_weight: 0.2
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  temperature: 0.7
+  max_tokens: 16000
+  timeout: 120
+
+prompt:
+  system_message: |
+    You are an expert in numerical linear algebra and Krylov subspace methods,
+    evolving solvers for PDE linear systems. solve(A, b, problem) receives a
+    matvec-only view A of a sparse matrix (A @ v, counted; A.diagonal();
+    A.shape; the entries are NOT exposed), a right-hand side b, and a problem
+    descriptor {"name", "spd", "n", "tol", "max_matvecs"}. Return x with true
+    relative residual ||b - A x|| / ||b|| <= tol within max_matvecs
+    matrix-vector products.
+
+    The evaluator counts every matvec itself and recomputes the true residual;
+    candidate-reported numbers are ignored, and a failed problem scores a
+    fixed penalty. Fitness is the geometric-mean speedup over an
+    unpreconditioned baseline (CG for SPD problems, GMRES(30) otherwise):
+    fewer counted matvecs for the same tolerance means a higher score.
+
+    Worth trying:
+    * Jacobi-style scaling from A.diagonal() where the diagonal varies
+      (implicit_heat_2d); it is a no-op on poisson_2d, whose diagonal is
+      constant.
+    * Polynomial preconditioners built from matvecs; their coefficients are
+      the learned component of this example.
+    * On the nonsymmetric advection_diffusion_2d problem, the choice between
+      BiCGStab and GMRES and the GMRES restart length both matter.
+    * Initial guesses from cheaper solves and tolerance scheduling.
+    CG requires SPD: only use it when problem["spd"] is true. Keep the code
+    robust: guard against breakdowns and always return the best x found.
+
+    The problems are re-randomized at every evaluation (grid jitter,
+    coefficient fields, right-hand sides, and an unknown permutation of the
+    unknowns): a matrix rebuilt from the problem name and size, or from
+    probing a few columns of A, will not match the instance you are given,
+    and values cached from a previous evaluation are worthless. All matrix
+    access must go through the provided A view.
+  num_top_programs: 3
+  num_diverse_programs: 2
+
+database:
+  population_size: 100
+  archive_size: 30
+  num_islands: 3
+  # MAP-Elites grid over two of the per-problem speedups the evaluator returns
+  feature_dimensions: ["poisson_2d_speedup", "advection_diffusion_2d_speedup"]
+
+evaluator:
+  timeout: 120
+  parallel_evaluations: 1
+  cascade_evaluation: false
+
+diff_based_evolution: true
+max_code_length: 20000

@@ -48,6 +48,11 @@ class CoevolutionResult:
 CompetitiveEvaluator = Callable[[str, str, Tuple[Opponent, ...]], Dict[str, float]]
 
 
+def _has_finite_score(metrics: Mapping[str, object]) -> bool:
+    score = metrics.get("combined_score")
+    return not isinstance(score, bool) and isinstance(score, (int, float)) and math.isfinite(score)
+
+
 def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -155,7 +160,10 @@ async def _run_coevolution(
     output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = output_dir / "coevolution.json"
     names = list(populations)
-    seeds = {name: Path(spec.initial_program).read_text() for name, spec in populations.items()}
+    seeds = {
+        name: Path(spec.initial_program).read_text(encoding="utf-8")
+        for name, spec in populations.items()
+    }
     identity = {
         "evaluation_id": evaluation_id,
         "populations": [
@@ -233,7 +241,7 @@ async def _run_coevolution(
         engine = None
         try:
             seed_file = attempt / ("initial" + Path(spec.initial_program).suffix)
-            seed_file.write_text(seeds[name])
+            seed_file.write_text(seeds[name], encoding="utf-8")
             engine = OpenEvolve(str(seed_file), evaluation_file, config, str(attempt))
             # Rebuild the grid, archive, feature statistics and best references
             # from freshly evaluated retained programs, rather than changing only
@@ -245,14 +253,15 @@ async def _run_coevolution(
             ):
                 program = Program.from_dict(copy.deepcopy(saved))
                 program.metrics = await engine.evaluator.evaluate_program(program.code, program.id)
-                score = program.metrics.get("combined_score")
-                if not isinstance(score, (int, float)) or not math.isfinite(score):
+                if not _has_finite_score(program.metrics):
                     raise ValueError(
                         f"Re-evaluation failed for {name}/{program.id}: {program.metrics}"
                     )
                 program.artifacts_json = None
                 program.artifact_dir = None
                 program.prompts = None
+                # The saved parent score predates this evaluation against the frozen opponents.
+                program.metadata.pop("parent_metrics", None)
                 program.metadata["coevolution_context"] = context_id
                 engine.database.add(program, target_island=program.metadata.get("island", 0))
                 artifacts = engine.evaluator.get_pending_artifacts(program.id)
@@ -263,9 +272,7 @@ async def _run_coevolution(
             for key, value in old.get("schedule", {}).items():
                 setattr(engine.database, key, copy.deepcopy(value))
             champion = await engine.run(iterations=iterations_per_phase)
-            if champion is None or not math.isfinite(
-                champion.metrics.get("combined_score", float("nan"))
-            ):
+            if champion is None or not _has_finite_score(champion.metrics):
                 raise ValueError(f"No valid champion for {name}")
             updated = copy.deepcopy(state)
             for program in engine.database.programs.values():

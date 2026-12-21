@@ -4,9 +4,39 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from openevolve.config import DatabaseConfig
 from openevolve.database import Program, ProgramDatabase
+
+
+class TestCheckpointIslandProgress(unittest.TestCase):
+    def setUp(self):
+        # Resume a real run with two additional islands, one generation before migration.
+        checkpoint = (
+            Path(__file__).resolve().parents[1]
+            / "examples/arc_benchmark/outputs/evaluation_task_0/checkpoints/checkpoint_100"
+        )
+        with (checkpoint / "metadata.json").open() as f:
+            self.saved = json.load(f)
+        self.resumed = ProgramDatabase(
+            DatabaseConfig(
+                db_path=str(checkpoint),
+                num_islands=len(self.saved["islands"]) + 2,
+                migration_interval=2,
+            )
+        )
+
+    def test_expansion_preserves_island_bests(self):
+        self.assertEqual(
+            self.resumed.island_best_programs, self.saved["island_best_programs"] + [None, None]
+        )
+
+    def test_expansion_preserves_migration_schedule(self):
+        self.assertEqual(self.resumed.island_generations, self.saved["island_generations"] + [0, 0])
+        self.assertFalse(self.resumed.should_migrate())
+        self.resumed.increment_island_generation()
+        self.assertTrue(self.resumed.should_migrate())
 
 
 class TestCheckpointIslands(unittest.TestCase):

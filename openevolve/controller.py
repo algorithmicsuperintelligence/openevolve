@@ -122,6 +122,12 @@ class OpenEvolve:
         # Load initial program
         self.initial_program_path = initial_program_path
         self.initial_program_code = self._load_initial_program()
+        if len(self.initial_program_code) > self.config.max_code_length:
+            logger.warning(
+                f"Initial program length ({len(self.initial_program_code)} chars) exceeds "
+                f"config.max_code_length ({self.config.max_code_length}); "
+                "children longer than max_code_length will be rejected pre-evaluation."
+            )
         if not self.config.language:
             self.config.language = extract_code_language(self.initial_program_code)
 
@@ -152,7 +158,14 @@ class OpenEvolve:
                     f"extension than '{initial_program_path}'"
                 )
             with open(seed_path, "r", encoding="utf-8") as f:
-                self.island_initial_program_codes[island_idx] = f.read()
+                seed_code = f.read()
+            if len(seed_code) > self.config.max_code_length:
+                logger.warning(
+                    f"Island {island_idx} initial program length ({len(seed_code)} chars) "
+                    f"exceeds config.max_code_length ({self.config.max_code_length}); "
+                    "children longer than max_code_length will be rejected pre-evaluation."
+                )
+            self.island_initial_program_codes[island_idx] = seed_code
 
         # Set the file_suffix in config (can be overridden in YAML)
         if not hasattr(self.config, "file_suffix") or self.config.file_suffix == ".py":
@@ -473,6 +486,8 @@ class OpenEvolve:
                 self.evolution_tracer,
                 file_suffix=self.config.file_suffix,
                 island_selector=self.island_selector,
+                log_file=getattr(self, "_log_file", None),
+                run_id=self.run_id,
             )
 
             # Set up signal handlers for graceful shutdown
@@ -628,7 +643,9 @@ class OpenEvolve:
                         "generation": best_program.generation,
                         "iteration": best_program.iteration_found,
                         "current_iteration": iteration,
-                        "metrics": best_program.metrics,
+                        # Program.to_dict() normalizes numpy metric values, so this
+                        # stays JSON-serializable for Programs added outside the evaluator.
+                        "metrics": best_program.to_dict()["metrics"],
                         "language": best_program.language,
                         "timestamp": best_program.timestamp,
                         "saved_at": time.time(),
@@ -668,6 +685,13 @@ class OpenEvolve:
         # Check if shutdown or early stopping was triggered
         if self.parallel_controller.shutdown_event.is_set():
             logger.info("Evolution stopped due to shutdown request")
+            return
+        elif (
+            self.config.max_total_tokens is not None
+            and self.parallel_controller.token_budget_exhausted
+        ):
+            if self.parallel_controller.completed_iterations:
+                self._save_checkpoint(self.parallel_controller.last_processed_iteration)
             return
         elif self.parallel_controller.early_stopping_triggered:
             logger.info("Evolution stopped due to early stopping - saving final checkpoint")
@@ -721,7 +745,9 @@ class OpenEvolve:
                     "iteration": program.iteration_found,
                     "timestamp": program.timestamp,
                     "parent_id": program.parent_id,
-                    "metrics": program.metrics,
+                    # Program.to_dict() normalizes numpy metric values, so this stays
+                    # JSON-serializable for Programs added outside the evaluator.
+                    "metrics": program.to_dict()["metrics"],
                     "language": program.language,
                     "saved_at": time.time(),
                 },

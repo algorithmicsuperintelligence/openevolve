@@ -3,12 +3,14 @@ Tests for PromptSampler in openevolve.prompt.sampler
 """
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
 from openevolve.config import Config
 from openevolve.prompt.sampler import PromptSampler
+from openevolve.prompt.templates import DEFAULT_TEMPLATES
 
 
 class TestPromptSampler(unittest.TestCase):
@@ -18,6 +20,43 @@ class TestPromptSampler(unittest.TestCase):
         """Set up test prompt sampler"""
         config = Config()
         self.prompt_sampler = PromptSampler(config.prompt)
+
+    def test_fitness_trend_uses_the_current_programs_parent(self):
+        for peer_score in (0.8, 0.3):
+            with self.subTest(peer_score=peer_score):
+                prompt = self.prompt_sampler.build_prompt(
+                    program_metrics={"combined_score": 0.8},
+                    lineage_parent_metrics={"combined_score": 0.95},
+                    previous_programs=[{"metrics": {"combined_score": peer_score}}],
+                )["user"]
+                self.assertIn("Fitness declined: 0.9500 → 0.8000", prompt)
+
+    def test_zero_is_a_valid_parent_score(self):
+        prompt = self.prompt_sampler.build_prompt(
+            program_metrics={"combined_score": 0.8},
+            lineage_parent_metrics={"combined_score": 0.0},
+        )["user"]
+        self.assertIn("Fitness improved: 0.0000 → 0.8000", prompt)
+
+    def test_seed_has_no_fitness_trend_or_history_outcome_against_zero(self):
+        metrics = {"combined_score": 0.8}
+        prompt = self.prompt_sampler.build_prompt(
+            program_metrics=metrics,
+            previous_programs=[{"metrics": metrics}],
+        )["user"]
+        self.assertNotIn("Fitness unchanged", prompt)
+        self.assertIn("No comparable parent metrics", prompt)
+
+    def test_history_compares_only_metrics_present_in_both_versions(self):
+        prompt = self.prompt_sampler.build_prompt(
+            previous_programs=[
+                {
+                    "metrics": {"score": 0.0, "new_metric": 1.0},
+                    "metadata": {"parent_metrics": {"score": 1.0}},
+                }
+            ],
+        )["user"]
+        self.assertIn("Regression in all metrics with a baseline", prompt)
 
     def test_build_prompt(self):
         """Test building a prompt"""
@@ -52,6 +91,45 @@ class TestPromptSampler(unittest.TestCase):
         self.assertIn("def test(): pass", prompt["user"])
         # Check that the score value appears in the prompt (either as fitness or metrics)
         self.assertIn("0.5", prompt["user"])
+
+    def test_history_section_limits(self):
+        programs = [
+            {"id": str(i), "code": f"code_{i}", "metadata": {"changes": f"change_{i}"}}
+            for i in range(5)
+        ]
+        for attempts, inspirations, expected_changes, expected_codes in [
+            (None, None, [4, 3, 2], [1, 2, 3, 4]),
+            (4, 1, [4, 3, 2, 1], [1]),
+            (0, 0, [], []),
+            (10, 10, [4, 3, 2, 1, 0], [1, 2, 3, 4]),
+        ]:
+            with self.subTest(attempts=attempts, inspirations=inspirations):
+                config = Config.from_dict(
+                    {
+                        "prompt": {
+                            "num_top_programs": 1,
+                            "num_previous_attempts": attempts,
+                            "num_inspirations": inspirations,
+                        }
+                    }
+                )
+                prompt = PromptSampler(config.prompt).build_prompt(
+                    current_program="current",
+                    previous_programs=programs,
+                    top_programs=programs[:1],
+                    inspirations=programs,
+                )["user"]
+                self.assertEqual(
+                    [int(i) for i in re.findall(r"- Changes: change_(\d+)", prompt)],
+                    expected_changes,
+                )
+                self.assertEqual([i for i in range(1, 5) if f"code_{i}" in prompt], expected_codes)
+                self.assertEqual(prompt.count("code_0"), 1)
+
+    def test_negative_history_limits_are_rejected(self):
+        for name in ("num_previous_attempts", "num_inspirations"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                Config.from_dict({"prompt": {name: -1}})
 
     def test_top_program_metrics_use_neutral_descriptions(self):
         """Report metric values without inferring that they indicate good performance."""
@@ -102,6 +180,22 @@ class TestPromptSampler(unittest.TestCase):
 
         self.assertIn("Key features: Observed: score (0.0000)", prompt["user"])
         self.assertNotIn("Metric: score", prompt["user"])
+
+    def test_evaluation_template_shows_numeric_scalar_scores(self):
+        """Bracketed placeholders like [score] make small judges answer with arrays."""
+        templates = {
+            "prompts/defaults/evaluation.txt": self.prompt_sampler.template_manager.get_template(
+                "evaluation"
+            ),
+            "templates.EVALUATION_TEMPLATE": DEFAULT_TEMPLATES["evaluation"],
+        }
+        for source, template in templates.items():
+            with self.subTest(source=source):
+                rendered = template.format(current_program="x = 1")
+                self.assertNotIn("[score]", rendered)
+                example = json.loads(rendered[rendered.rindex("{") : rendered.rindex("}") + 1])
+                for metric in ("readability", "maintainability", "efficiency"):
+                    self.assertIs(type(example[metric]), float)
 
 
 if __name__ == "__main__":

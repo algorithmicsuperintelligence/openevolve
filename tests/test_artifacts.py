@@ -260,14 +260,54 @@ class TestPromptArtifacts(unittest.TestCase):
 
     def test_render_artifacts_security_filter(self):
         """Test that security filter redacts potential tokens"""
-        # Create content that looks like a token
-        token_like_content = "x" * 40  # 40 character string that looks like a token
+        # Mixed letters and digits distinguish a token from a long code identifier.
+        token_like_content = "A1b2C3d4Z9x8Y7w6" * 3
         artifacts = {"suspicious_log": token_like_content}
 
         rendered = self.sampler._render_artifacts(artifacts)
 
         # Should be redacted by security filter
         self.assertIn("<REDACTED_TOKEN>", rendered)
+
+    def test_security_filter_preserves_compiler_identifiers(self):
+        text = (
+            "Metal error: kIOGPUCommandBufferCallbackErrorInvalidResource\n"
+            "Java error: UnsupportedOperationExceptionInStageTwo\n"
+            "Commit: 01cb16ad23d40de836f58ecaf9283318bd4d52c6"
+        )
+
+        filtered = self.sampler._apply_security_filter(text)
+
+        self.assertEqual(filtered, text)
+
+    def test_security_filter_preserves_parser_token_diagnostics(self):
+        text = (
+            "SyntaxError: unexpected token: '}' at line 14\n"
+            "Parser: expected token: ';' at line 7\n"
+            "Parser: expected token: IDENTIFIER at line 9"
+        )
+
+        filtered = self.sampler._apply_security_filter(text)
+
+        self.assertEqual(filtered, text)
+
+    def test_security_filter_redacts_secret_assignments(self):
+        text = "\n".join(
+            [
+                "API_TOKEN=example-access-token",
+                "password: example-password",
+                "key=sk-" + "A" * 48,
+            ]
+        )
+
+        filtered = self.sampler._apply_security_filter(text)
+
+        self.assertNotIn("example-access-token", filtered)
+        self.assertNotIn("example-password", filtered)
+        self.assertIn("API_TOKEN=<REDACTED>", filtered)
+        self.assertIn("password=<REDACTED>", filtered)
+        self.assertIn("key=<REDACTED_API_KEY>", filtered)
+        self.assertNotIn("<REDACTED_TOKEN>", filtered)
 
     def test_safe_decode_artifact_string(self):
         """Test safe decoding of string artifacts"""

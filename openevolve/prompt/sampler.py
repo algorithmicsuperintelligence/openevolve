@@ -65,6 +65,7 @@ class PromptSampler:
         feature_dimensions: Optional[List[str]] = None,
         current_changes_description: Optional[str] = None,
         island_id: Optional[int] = None,
+        lineage_parent_metrics: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> Dict[str, str]:
         """
@@ -83,6 +84,7 @@ class PromptSampler:
             template_key: Optional override for template key
             program_artifacts: Optional artifacts from program evaluation
             island_id: Island receiving the child program
+            lineage_parent_metrics: Parent metrics recorded for the last mutation, if available
             **kwargs: Additional keys to replace in the user prompt
 
         Returns:
@@ -137,7 +139,7 @@ class PromptSampler:
 
         # Identify areas for improvement
         improvement_areas = self._identify_improvement_areas(
-            current_program, parent_program, program_metrics, previous_programs, feature_dimensions
+            current_program, program_metrics, lineage_parent_metrics, feature_dimensions
         )
 
         # Format evolution history
@@ -170,6 +172,7 @@ class PromptSampler:
             current_program=current_program,
             language=language,
             artifacts=artifacts_section,
+            lineage_parent_metrics=lineage_parent_metrics,
             **kwargs,
         )
 
@@ -191,7 +194,7 @@ class PromptSampler:
         # Use safe formatting to handle mixed numeric and string values
         formatted_parts = []
         for name, value in metrics.items():
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 try:
                     formatted_parts.append(f"- {name}: {value:.4f}")
                 except (ValueError, TypeError):
@@ -203,9 +206,8 @@ class PromptSampler:
     def _identify_improvement_areas(
         self,
         current_program: str,
-        parent_program: str,
         metrics: Dict[str, float],
-        previous_programs: List[Dict[str, Any]],
+        lineage_parent_metrics: Optional[Dict[str, Any]],
         feature_dimensions: Optional[List[str]] = None,
     ) -> str:
         """Identify improvement areas with proper fitness/feature separation"""
@@ -213,13 +215,9 @@ class PromptSampler:
         improvement_areas = []
         feature_dimensions = feature_dimensions or []
 
-        # Calculate fitness (excluding feature dimensions)
-        current_fitness = get_fitness_score(metrics, feature_dimensions)
-
-        # Track fitness changes (not individual metrics)
-        if previous_programs:
-            prev_metrics = previous_programs[-1].get("metrics", {})
-            prev_fitness = get_fitness_score(prev_metrics, feature_dimensions)
+        if metrics and lineage_parent_metrics:
+            current_fitness = get_fitness_score(metrics, feature_dimensions)
+            prev_fitness = get_fitness_score(lineage_parent_metrics, feature_dimensions)
 
             if current_fitness > prev_fitness:
                 msg = self.template_manager.get_fragment(
@@ -276,7 +274,10 @@ class PromptSampler:
 
         # Format previous attempts (most recent first)
         previous_attempts_str = ""
-        selected_previous = previous_programs[-min(3, len(previous_programs)) :]
+        limit = self.config.num_previous_attempts
+        if limit is None:
+            limit = 3
+        selected_previous = previous_programs[-limit:] if limit else []
 
         for i, program in enumerate(reversed(selected_previous)):
             attempt_number = len(previous_programs) - i
@@ -301,8 +302,7 @@ class PromptSampler:
             performance_str = ", ".join(performance_parts)
 
             # Determine outcome based on comparison with parent (only numeric metrics)
-            parent_metrics = program.get("metadata", {}).get("parent_metrics", {})
-            outcome = self.template_manager.get_fragment("attempt_mixed_metrics")
+            parent_metrics = program.get("metadata", {}).get("parent_metrics") or {}
 
             # Safely compare only numeric metrics
             program_metrics = program.get("metrics", {})
@@ -313,7 +313,7 @@ class PromptSampler:
 
             for m in program_metrics:
                 prog_value = program_metrics.get(m, 0)
-                parent_value = parent_metrics.get(m, 0)
+                parent_value = parent_metrics.get(m)
 
                 # Only compare genuine numeric metrics. Boolean flags (which subclass int
                 # in Python) such as valid=False -> valid=True must not be treated as
@@ -345,6 +345,10 @@ class PromptSampler:
                 outcome = self.template_manager.get_fragment("attempt_all_metrics_improved")
             elif numeric_comparisons_regressed and all(numeric_comparisons_regressed):
                 outcome = self.template_manager.get_fragment("attempt_all_metrics_regressed")
+            elif numeric_comparisons_improved:
+                outcome = self.template_manager.get_fragment("attempt_mixed_metrics")
+            else:
+                outcome = self.template_manager.get_fragment("attempt_no_comparable_metrics")
 
             previous_attempts_str += (
                 previous_attempt_template.format(
@@ -376,7 +380,7 @@ class PromptSampler:
             if not key_features:
                 key_features = []
                 for name, value in program.get("metrics", {}).items():
-                    if isinstance(value, (int, float)):
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
                         try:
                             key_features.append(
                                 self.template_manager.get_fragment("top_program_metrics_prefix")
@@ -480,7 +484,7 @@ class PromptSampler:
 
         # Format inspirations section
         inspirations_section_str = self._format_inspirations_section(
-            deduped_inspirations, language, feature_dimensions
+            deduped_inspirations[: self.config.num_inspirations], language, feature_dimensions
         )
 
         # Combine into full history
@@ -610,7 +614,11 @@ class PromptSampler:
         # Analyze metrics for standout characteristics
         metrics = program.get("metrics", {})
         for metric_name, value in metrics.items():
-            if isinstance(value, (int, float)):
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and not math.isnan(float(value))
+            ):
                 if value >= 0.9:
                     features.append(
                         f"{self.template_manager.get_fragment('inspiration_metrics_excellent').format(metric_name=metric_name, value=value)}"
@@ -752,10 +760,24 @@ class PromptSampler:
         # Named "redaction_patterns" rather than "secret_*" so SAST tools do not
         # misread this redaction table as a hardcoded secret.
         redaction_patterns = [
-            (r"[A-Za-z0-9]{32,}", "<REDACTED_TOKEN>"),  # Long alphanumeric tokens
-            (r"sk-[A-Za-z0-9]{48}", "<REDACTED_API_KEY>"),  # OpenAI-style API keys
+            (r"\bsk-[A-Za-z0-9_-]{20,}\b", "<REDACTED_API_KEY>"),  # OpenAI-style API keys
+            # Require both letters and digits so long compiler identifiers are preserved.
+            # Hexadecimal digests such as Git commit SHAs are ordinary diagnostic data.
+            (
+                r"(?![0-9A-Fa-f]{32,}(?![A-Za-z0-9]))"
+                r"(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*[0-9])"
+                r"[A-Za-z0-9]{32,}",
+                "<REDACTED_TOKEN>",
+            ),
             (r"password[=:]\s*[^\s]+", "password=<REDACTED>"),  # Password assignments
-            (r"token[=:]\s*[^\s]+", "token=<REDACTED>"),  # Token assignments
+            # Leave parser diagnostics and short quoted tokens such as
+            # "unexpected token: '}'" untouched.
+            (
+                r"(?<![A-Za-z0-9_])(?<!unexpected )(?<!expected )"
+                r"([A-Za-z0-9_-]*token)\s*[=:]\s*"
+                r"(?!['\"](?:[^\sA-Za-z0-9]+|[^\s]{1,2})['\"])\S+",
+                r"\1=<REDACTED>",
+            ),
         ]
 
         for pattern, replacement in redaction_patterns:

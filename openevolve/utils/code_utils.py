@@ -257,6 +257,15 @@ def parse_full_rewrite(llm_response: str, language: str = "python") -> Optional[
     Returns:
         Extracted code or None if not found
     """
+    # Prefer matching a closing fence on its own line so triple backticks embedded inside
+    # Python docstrings/string literals do not prematurely truncate the code block.
+    standalone_lang_pattern = (
+        r"```" + re.escape(language) + r"[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*(?:\r?\n|$)"
+    )
+    matches = re.findall(standalone_lang_pattern, llm_response, re.DOTALL)
+    if matches:
+        return matches[0].strip()
+
     code_block_pattern = r"```" + re.escape(language) + r"[ \t]*\r?\n(.*?)```"
     matches = re.findall(code_block_pattern, llm_response, re.DOTALL)
 
@@ -264,6 +273,11 @@ def parse_full_rewrite(llm_response: str, language: str = "python") -> Optional[
         return matches[0].strip()
 
     # Fallback to any code block, without its language tag if it has one
+    standalone_any_pattern = r"```(?:[^\s`]*[ \t]*\r?\n)?(.*?)\r?\n[ \t]*```[ \t]*(?:\r?\n|$)"
+    matches = re.findall(standalone_any_pattern, llm_response, re.DOTALL)
+    if matches:
+        return matches[0].strip()
+
     code_block_pattern = r"```(?:[^\s`]*[ \t]*\r?\n)?(.*?)```"
     matches = re.findall(code_block_pattern, llm_response, re.DOTALL)
 
@@ -356,6 +370,22 @@ def calculate_edit_distance(code1: str, code2: str) -> int:
     return dp[m][n]
 
 
+# ES module imports/exports and brace-bodied classes, which Python never uses
+_JS_MODULE_OR_CLASS = re.compile(
+    r"^(import\s[^\n]*\bfrom\s*['\"]|import\s*['\"{*]|export\s"
+    r"|class\s+\w+(\s+extends\s+[\w.]+)?\s*\{)",
+    re.MULTILINE,
+)
+
+# Rust functions, `pub` items, `use` paths and impl blocks, none of which start a
+# line in the other detected languages
+_RUST_SIGNATURE = re.compile(
+    r"^(module|(pub(\([^)]*\))?\s+)?fn\s|let mut\s|impl\b"
+    r"|pub(\([^)]*\))?\s+(struct|enum|trait|mod|const|static|type|use)\s|use\s+\w+::)",
+    re.MULTILINE,
+)
+
+
 def extract_code_language(code: str) -> str:
     """
     Try to determine the language of a code snippet
@@ -367,19 +397,26 @@ def extract_code_language(code: str) -> str:
         Detected language or "unknown"
     """
     # Look for common language signatures
-    # Java imports also match Python's generic import signature.
-    if re.search(r"^(import|from|def|class)\s", code, re.MULTILINE) and not re.search(
-        r"^(package\s+[\w.]+\s*;|public class\s)", code, re.MULTILINE
+    # Java imports and JavaScript ES module imports and classes also match
+    # Python's generic import and class signatures.
+    if (
+        re.search(r"^(import|from|def|class)\s", code, re.MULTILINE)
+        and not re.search(r"^(package\s+[\w.]+\s*;|public class\s)", code, re.MULTILINE)
+        and not _JS_MODULE_OR_CLASS.search(code)
     ):
         return "python"
     elif re.search(r"^(package|import java|public class)", code, re.MULTILINE):
         return "java"
     elif re.search(r"^(#include|int main|void main)", code, re.MULTILINE):
         return "cpp"
-    elif re.search(r"^(function|var|let|const|console\.log)", code, re.MULTILINE):
-        return "javascript"
-    elif re.search(r"^(module|fn|let mut|impl)", code, re.MULTILINE):
+    # Rust items are checked before JavaScript, whose signature also matches a
+    # top-level Rust `const` or `let`.
+    elif _RUST_SIGNATURE.search(code):
         return "rust"
+    elif re.search(
+        r"^(function|var|let|const|console\.log)", code, re.MULTILINE
+    ) or _JS_MODULE_OR_CLASS.search(code):
+        return "javascript"
     elif re.search(r"^(SELECT|CREATE TABLE|INSERT INTO)", code, re.MULTILINE):
         return "sql"
 

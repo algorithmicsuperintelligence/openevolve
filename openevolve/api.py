@@ -3,21 +3,22 @@ High-level API for using OpenEvolve as a library
 """
 
 import asyncio
+import inspect
+import os
 import pickle
 import tempfile
 import textwrap
-import os
 import uuid
-import inspect
-from typing import Union, Callable, Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from openevolve.config import Config, LLMModelConfig, load_config
 from openevolve.controller import OpenEvolve
-from openevolve.config import Config, load_config, LLMModelConfig
 from openevolve.database import Program
 from openevolve.population import PopulationStrategy
 from openevolve.selection import IslandSelector
+from openevolve.utils.metrics_utils import get_fitness_score
 
 
 @dataclass
@@ -67,7 +68,8 @@ def run_evolution(
         island_selector: Optional callable that chooses an island ID from an
             IslandSelectionContext. When omitted, the existing balanced scheduling is used.
         population_strategy: Optional PopulationStrategy with decision hooks for
-            admission, cell replacement, archive membership, eviction, and migration.
+            admission, cell replacement, archive membership, eviction, migration,
+            and inspiration selection.
 
     Returns:
         EvolutionResult with best program and metrics
@@ -170,7 +172,7 @@ async def _run_evolution_async(
 
         # Auto-disable cascade evaluation if the evaluator doesn't define stage functions
         if config_obj.evaluator.cascade_evaluation:
-            with open(evaluator_path, "r") as f:
+            with open(evaluator_path, "r", encoding="utf-8") as f:
                 eval_content = f.read()
             if "evaluate_stage1" not in eval_content:
                 config_obj.evaluator.cascade_evaluation = False
@@ -185,7 +187,9 @@ async def _run_evolution_async(
             population_strategy=population_strategy,
         )
 
-        best_program = await controller.run(iterations=iterations,target_score=target_score,checkpoint_path=checkpoint_path)
+        best_program = await controller.run(
+            iterations=iterations, target_score=target_score, checkpoint_path=checkpoint_path
+        )
 
         # Prepare result
         best_score = 0.0
@@ -196,12 +200,8 @@ async def _run_evolution_async(
             best_code = best_program.code
             metrics = best_program.metrics or {}
 
-            if "combined_score" in metrics:
-                best_score = metrics["combined_score"]
-            elif metrics:
-                numeric_metrics = [v for v in metrics.values() if isinstance(v, (int, float))]
-                if numeric_metrics:
-                    best_score = sum(numeric_metrics) / len(numeric_metrics)
+            if metrics:
+                best_score = get_fitness_score(metrics, config_obj.database.feature_dimensions)
 
         return EvolutionResult(
             best_program=best_program,
@@ -256,7 +256,7 @@ def _prepare_program(
         temp_dir = tempfile.gettempdir()
 
     program_file = os.path.join(temp_dir, f"program_{uuid.uuid4().hex[:8]}.py")
-    with open(program_file, "w") as f:
+    with open(program_file, "w", encoding="utf-8") as f:
         f.write(code)
     temp_files.append(program_file)
 
@@ -361,7 +361,7 @@ def evaluate(program_path):
         temp_dir = tempfile.gettempdir()
 
     eval_file = os.path.join(temp_dir, f"evaluator_{uuid.uuid4().hex[:8]}.py")
-    with open(eval_file, "w") as f:
+    with open(eval_file, "w", encoding="utf-8") as f:
         f.write(evaluator_code)
     temp_files.append(eval_file)
 

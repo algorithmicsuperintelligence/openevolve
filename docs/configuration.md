@@ -45,6 +45,8 @@ prompt:
   # Sophisticated inspiration system
   num_top_programs: 3         # Best performers
   num_diverse_programs: 2     # Creative exploration
+  num_previous_attempts: 4    # Ranked island programs to summarize under Previous Attempts
+  num_inspirations: 1         # Island programs to sample as inspirations
   include_artifacts: true     # Execution feedback
   
   # Custom templates
@@ -52,8 +54,46 @@ prompt:
   use_template_stochasticity: true  # Randomized prompts
 ```
 
+The two optional counts accept non-negative integers. A zero omits entries from that
+section. When `num_previous_attempts` is unset, the worker passes the top
+`num_top_programs` programs and the prompt summarizes the last three of those at most.
+When `num_inspirations` is unset, the worker samples up to `num_diverse_programs`
+inspirations. Fewer may appear when the island has fewer candidates or when a sampled
+program already appears among the top or diverse programs.
+
 For Gemini embeddings, set `GEMINI_API_KEY`. `GOOGLE_API_KEY` is also supported
 as a fallback. OpenEvolve uses Google's OpenAI-compatible endpoint automatically.
+
+## Run-level token budget
+
+Set `max_total_tokens` at the top level to a positive integer. Omit it or use
+`null` (the default) to run without a token limit.
+
+```yaml
+max_iterations: 1000
+max_total_tokens: 500000
+```
+
+The parallel controller stops submitting iterations when reported usage reaches
+the budget. It processes outstanding results under their usual deadlines, then
+saves a final checkpoint and logs any overshoot. This is a **soft limit**.
+Even a single response can exceed the remaining budget.
+
+The total includes reported generation, evaluator feedback and novelty checks
+during evolution, including usage returned with failed or rejected candidates.
+It excludes initial seed evaluation and calls for which no usage is returned.
+Keep an iteration limit in place if your provider omits usage.
+
+Checkpoints store cumulative usage even when the limit is disabled. For example,
+resuming with 480,000 tokens used leaves 20,000 under the limit above. If the
+checkpoint has already reached the limit, raise or remove it to continue.
+Older checkpoints without usage start at zero and log a warning when a limit is set.
+
+The same checkpoints also split the total by where the call was made: `proposal`
+(generation), `evaluator` (LLM feedback) and `novelty` (the novelty judge). The end of
+a run logs this split with an `other` share, which is usage no call site tagged. Usage
+restored from a checkpoint saved before the split shows up as `other`. The split is for
+reporting only. The budget compares the total.
 
 ## Command-Line Options
 
@@ -143,6 +183,15 @@ evaluator through environment variables. (Note: custom top-level keys in
   If there is already a `combined_score` and the judge returns numeric scores,
   the final score is 70% evaluator score and 30% mean judge score.
   `llm_feedback_weight` scales the reported judge metrics, not that blend.
+- `evaluator.llm_score_bounds` (`[low, high]`) discards judge scores outside the
+  range before they are averaged or blended, the same way non-finite scores are
+  discarded. Left at `null`, the built-in evaluation template (which asks for
+  0.0–1.0) is bounded to `[0.0, 1.0]`, and a custom `evaluation` template in
+  `prompt.template_dir` keeps any finite scale. Set explicit bounds for a custom
+  scale, or `[-.inf, .inf]` to turn the check off.
+- `evaluator.llm_feedback_strip_comments: true` removes comments and docstrings
+  from Python candidates before they are shown to the judge, so text in comments
+  cannot steer the judge's scores. Code in other languages is sent unchanged.
 - `prompt.use_template_stochasticity` samples wording from
   `prompt.template_variations` for matching placeholders in the user template.
   It changes the prompt text, not how a candidate is scored. Use fixed wording
@@ -244,11 +293,13 @@ def select_island(context):
     # Schedule the next iteration on the island with the fewest pending tasks.
     return min(range(len(context.islands)), key=lambda i: context.pending_counts[i])
 
-result = run_evolution(
-    initial_program="program.py",
-    evaluator="evaluator.py",
-    island_selector=select_island,
-)
+
+if __name__ == "__main__":  # required: spawned workers import this module
+    result = run_evolution(
+        initial_program="program.py",
+        evaluator="evaluator.py",
+        island_selector=select_island,
+    )
 ```
 
 The selector receives a read-only `IslandSelectionContext` with the iteration number,
@@ -271,7 +322,9 @@ strategy = PopulationStrategy(
         candidate.metrics["combined_score"] >= incumbent.metrics["combined_score"]
     ),
 )
-result = run_evolution("program.py", "evaluator.py", population_strategy=strategy)
+
+if __name__ == "__main__":  # required: spawned workers import this module
+    result = run_evolution("program.py", "evaluator.py", population_strategy=strategy)
 ```
 
 Other optional hooks are `admit(state, candidate, island) -> bool`,
@@ -282,6 +335,34 @@ Other optional hooks are `admit(state, candidate, island) -> bool`,
 the archive, population limits, and migration generations. Unspecified hooks retain
 the existing rules. `ProgramDatabase` validates decisions and applies all changes;
 the strategy never receives the mutable database. The initial seed cannot be rejected.
+
+### Choosing complementary inspirations
+
+Use `select_inspirations(state, parent, island, limit)` to decide which programs
+to show alongside a parent. For example, if an evaluator reports accuracy and
+throughput for every program, pick specialists that improve on the parent:
+
+```python
+from openevolve.population import PopulationStrategy
+
+def specialists(state, parent, island, limit):
+    candidates = [state.programs[pid] for pid in sorted(state.islands[island])]
+    chosen = []
+    if not candidates:
+        return []
+    for metric in ("accuracy", "throughput"):
+        best = max(candidates, key=lambda p: p.metrics[metric])
+        if best.metrics[metric] > parent.metrics[metric] and best.id not in chosen:
+            chosen.append(best.id)
+    return chosen[:limit]
+
+strategy = PopulationStrategy(select_inspirations=specialists)
+```
+
+Pass the strategy to `run_evolution` as above. The hook runs in the controller
+and returns up to `limit` distinct IDs from the requested island, excluding
+the parent. It can return an empty list. The worker still omits programs
+already shown in the top or diverse sections. A zero limit skips the hook.
 
 ## Artifacts
 

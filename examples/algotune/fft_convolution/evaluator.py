@@ -6,6 +6,7 @@ AlgoTune baseline implementation to measure performance improvements.
 The speedup becomes the primary fitness score for evolution.
 """
 
+import copy
 import importlib.util
 import numpy as np
 import time
@@ -372,7 +373,9 @@ def evaluate(program_path, config=None):
 
                 # Measure evolved performance
                 evolved_result = measure_evolved_performance(
-                    program, problem, num_runs, warmup_runs, timeout_seconds
+                    # Hand the candidate its own copy so it cannot rewrite the problem
+                    # that the reference is_solution checks against.
+                    program, copy.deepcopy(problem), num_runs, warmup_runs, timeout_seconds
                 )
                 
                 if not evolved_result["success"]:
@@ -389,13 +392,13 @@ def evaluate(program_path, config=None):
                     evolved_solution = safe_convert(evolved_solution)
                     
                     try:
-                        # Use the evolved program's own is_solution method for validation
-                        # This ensures consistency between the extracted solve and validation logic
-                        evolved_solver = program.FFTConvolution()
-                        is_valid = evolved_solver.is_solution(problem, evolved_solution)
+                        # Validate with the reference AlgoTune task, never with the candidate's own
+                        # is_solution: that method lives inside the EVOLVE-BLOCK, so evolution could
+                        # rewrite it to accept anything.
+                        is_valid = task_instance.is_solution(problem, evolved_solution)
                         correctness_score = 1.0 if is_valid else 0.0
                     except Exception as e:
-                        print(f"Trial {trial}: Error checking solution validity with evolved is_solution: {e}")
+                        print(f"Trial {trial}: Error checking solution validity with reference is_solution: {e}")
                         correctness_score = 0.0
                         is_valid = False
 

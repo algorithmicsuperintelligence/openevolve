@@ -263,6 +263,19 @@ def generate_test_signals(num_signals=5):
     return test_signals
 
 
+def run_filter(program, noisy_signal, window_size, timeout_seconds):
+    # Keep the reference samples intact if the filter updates its input in place.
+    result = run_with_timeout(
+        program.process_signal,
+        args=(noisy_signal.copy(), window_size),
+        timeout_seconds=timeout_seconds,
+    )
+    filtered_signal = np.asarray(result)
+    if filtered_signal.ndim != 1:
+        raise ValueError("Expected a one-dimensional filtered signal")
+    return filtered_signal
+
+
 def evaluate(program_path):
     """
     Main evaluation function that tests the signal processing algorithm
@@ -275,8 +288,12 @@ def evaluate(program_path):
         spec.loader.exec_module(program)
 
         # Check if required function exists
-        if not hasattr(program, "run_signal_processing"):
-            return {"composite_score": 0.0, "error": "Missing run_signal_processing function"}
+        if not hasattr(program, "process_signal"):
+            return {
+                "combined_score": 0.0,
+                "composite_score": 0.0,
+                "error": "Missing process_signal function",
+            }
 
         # Generate test signals
         test_signals = generate_test_signals(5)
@@ -291,39 +308,14 @@ def evaluate(program_path):
                 # Run the algorithm with timeout
                 start_time = time.time()
 
-                # Call the program's main function
-                result = run_with_timeout(
-                    program.run_signal_processing,
-                    kwargs={
-                        "signal_length": len(noisy_signal),
-                        "noise_level": 0.3,
-                        "window_size": 20,
-                    },
-                    timeout_seconds=10,
-                )
+                window_size = 20
+                filtered_signal = run_filter(program, noisy_signal, window_size, timeout_seconds=10)
 
                 execution_time = time.time() - start_time
-
-                # Validate result format
-                if not isinstance(result, dict):
-                    print(f"Signal {i}: Invalid result format")
-                    continue
-
-                if "filtered_signal" not in result:
-                    print(f"Signal {i}: Missing filtered_signal in result")
-                    continue
-
-                filtered_signal = result["filtered_signal"]
 
                 if len(filtered_signal) == 0:
                     print(f"Signal {i}: Empty filtered signal")
                     continue
-
-                # Convert to numpy arrays
-                filtered_signal = np.array(filtered_signal)
-
-                # Calculate metrics using the generated test signal
-                window_size = 20
 
                 # Calculate all penalty components
                 S = calculate_slope_changes(filtered_signal)
@@ -393,6 +385,7 @@ def evaluate(program_path):
         # If no successful runs, return minimal scores
         if successful_runs == 0:
             return {
+                "combined_score": 0.0,
                 "composite_score": 0.0,
                 "slope_changes": 100.0,
                 "lag_error": 1.0,
@@ -431,6 +424,7 @@ def evaluate(program_path):
         )
 
         return {
+            "combined_score": safe_float(overall_score),
             "composite_score": safe_float(avg_composite_score),
             "overall_score": safe_float(overall_score),  # Primary selection metric
             "slope_changes": safe_float(avg_slope_changes),
@@ -450,7 +444,12 @@ def evaluate(program_path):
     except Exception as e:
         print(f"Evaluation failed: {str(e)}")
         print(traceback.format_exc())
-        return {"composite_score": 0.0, "overall_score": 0.0, "error": str(e)}
+        return {
+            "combined_score": 0.0,
+            "composite_score": 0.0,
+            "overall_score": 0.0,
+            "error": str(e),
+        }
 
 
 def evaluate_stage1(program_path):
@@ -464,45 +463,51 @@ def evaluate_stage1(program_path):
         spec.loader.exec_module(program)
 
         # Check if required function exists
-        if not hasattr(program, "run_signal_processing"):
-            return {"runs_successfully": 0.0, "error": "Missing run_signal_processing function"}
+        if not hasattr(program, "process_signal"):
+            return {
+                "combined_score": 0.0,
+                "runs_successfully": 0.0,
+                "error": "Missing process_signal function",
+            }
 
         # Quick test with small signal
         try:
-            result = run_with_timeout(
-                program.run_signal_processing,
-                kwargs={"signal_length": 100, "noise_level": 0.3, "window_size": 10},
-                timeout_seconds=5,
-            )
+            noisy_signal = generate_test_signals(1)[0][0][:100]
+            window_size = 10
+            filtered_signal = run_filter(program, noisy_signal, window_size, timeout_seconds=5)
+            if len(filtered_signal) == 0:
+                return {
+                    "combined_score": 0.0,
+                    "runs_successfully": 0.5,
+                    "error": "Empty filtered signal",
+                }
 
-            if isinstance(result, dict) and "filtered_signal" in result:
-                filtered_signal = result["filtered_signal"]
-                if len(filtered_signal) > 0:
-                    # Quick quality check
-                    composite_score = 0.5  # Baseline score for working programs
+            composite_score = 0.5
+            if len(filtered_signal) == len(noisy_signal) - window_size + 1:
+                composite_score += 0.2
 
-                    # Bonus for reasonable output length
-                    expected_length = 100 - 10 + 1  # signal_length - window_size + 1
-                    if len(filtered_signal) == expected_length:
-                        composite_score += 0.2
-
-                    return {
-                        "runs_successfully": 1.0,
-                        "composite_score": composite_score,
-                        "output_length": len(filtered_signal),
-                    }
-                else:
-                    return {"runs_successfully": 0.5, "error": "Empty filtered signal"}
-            else:
-                return {"runs_successfully": 0.3, "error": "Invalid result format"}
+            return {
+                "combined_score": composite_score,
+                "runs_successfully": 1.0,
+                "composite_score": composite_score,
+                "output_length": len(filtered_signal),
+            }
 
         except TimeoutError:
-            return {"runs_successfully": 0.0, "error": "Timeout in stage 1"}
+            return {"combined_score": 0.0, "runs_successfully": 0.0, "error": "Timeout in stage 1"}
         except Exception as e:
-            return {"runs_successfully": 0.0, "error": f"Stage 1 error: {str(e)}"}
+            return {
+                "combined_score": 0.0,
+                "runs_successfully": 0.0,
+                "error": f"Stage 1 error: {str(e)}",
+            }
 
     except Exception as e:
-        return {"runs_successfully": 0.0, "error": f"Stage 1 failed: {str(e)}"}
+        return {
+            "combined_score": 0.0,
+            "runs_successfully": 0.0,
+            "error": f"Stage 1 failed: {str(e)}",
+        }
 
 
 def evaluate_stage2(program_path):

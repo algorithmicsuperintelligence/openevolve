@@ -42,10 +42,26 @@ class TestCodeUtils(unittest.TestCase):
             "import java_api",
             "from java import util",
             'import os\npackage = "demo"',
+            "class Demo(Base):\n    pass",
+            "from typing import List\nclass Demo:\n    items: List[int] = []",
         ]
         for source in sources:
             with self.subTest(source=source):
                 self.assertEqual(extract_code_language(source), "python")
+
+    def test_extract_code_language_javascript_modules_and_classes(self):
+        sources = [
+            'import { readFileSync } from "node:fs";\nfunction solve() { return 1; }',
+            "import fs from 'fs';\nconst data = fs.readFileSync('input.txt');",
+            "import * as path from 'path';\nconst p = path.join('a', 'b');",
+            "import './polyfill.js';\nconst x = 1;",
+            "export function solve(n) {\n  return n;\n}",
+            "class Solver {\n  run() { return 1; }\n}",
+            "class Fast extends Solver {\n  run() { return 2; }\n}",
+        ]
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(extract_code_language(source), "javascript")
 
     def test_extract_code_language_other_signatures(self):
         sources = [
@@ -58,6 +74,19 @@ class TestCodeUtils(unittest.TestCase):
         for source, language in sources:
             with self.subTest(language=language):
                 self.assertEqual(extract_code_language(source), language)
+
+    def test_extract_code_language_rust_items(self):
+        sources = [
+            "use std::cmp::Ordering;\nconst LIMIT: usize = 16;\nfn main() {}",
+            "static LIMIT: u32 = 10;\nlet mut x = 1;",
+            "use std::collections::HashMap;\n\npub fn solve(xs: &[i64]) -> i64 {\n    0\n}",
+            "pub(crate) fn helper() {}",
+            "pub struct Solver {\n    n: usize,\n}",
+            "impl Solver {}",
+        ]
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(extract_code_language(source), "rust")
 
     def test_parse_full_rewrite_line_endings(self):
         for newline in ("\n", "\r\n"):

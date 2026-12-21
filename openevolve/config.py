@@ -3,6 +3,7 @@ Configuration handling for OpenEvolve
 """
 
 import logging
+import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
@@ -56,6 +57,7 @@ class LLMModelConfig:
     # API configuration
     api_base: str = None
     api_key: Optional[str] = None
+    api_type: Optional[str] = None
     name: str = None
 
     # LLM provider: "openai" (default), "claude_code" (Claude Code CLI)
@@ -100,6 +102,8 @@ class LLMModelConfig:
 
     def __post_init__(self):
         """Post-initialization to resolve ${VAR} env var references in api_key"""
+        if self.api_type is not None and self.api_type not in {"chat_completions", "responses"}:
+            raise ValueError("llm.api_type must be 'chat_completions' or 'responses'")
         self.api_key = _resolve_env_var(self.api_key)
 
 
@@ -109,6 +113,7 @@ class LLMConfig(LLMModelConfig):
 
     # API configuration
     api_base: str = "https://api.openai.com/v1"
+    api_type: Optional[str] = "chat_completions"
 
     # Generation parameters
     system_message: Optional[str] = "system_message"
@@ -194,6 +199,7 @@ class LLMConfig(LLMModelConfig):
             "provider": self.provider,
             "api_base": self.api_base,
             "api_key": self.api_key,
+            "api_type": self.api_type,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "max_tokens": self.max_tokens,
@@ -254,6 +260,7 @@ class LLMConfig(LLMModelConfig):
             "provider": self.provider,
             "api_base": self.api_base,
             "api_key": self.api_key,
+            "api_type": self.api_type,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "max_tokens": self.max_tokens,
@@ -320,6 +327,15 @@ class PromptConfig:
     code_length_threshold: Optional[int] = (
         None  # Deprecated: use suggest_simplification_after_chars
     )
+
+    num_previous_attempts: Optional[int] = None
+    num_inspirations: Optional[int] = None
+
+    def __post_init__(self):
+        for name in ("num_previous_attempts", "num_inspirations"):
+            count = getattr(self, name)
+            if count is not None and count < 0:
+                raise ValueError(f"prompt.{name} must be non-negative")
 
 
 @dataclass
@@ -428,6 +444,11 @@ class EvaluatorConfig:
     # LLM-based feedback
     use_llm_feedback: bool = False
     llm_feedback_weight: float = 0.1
+    # [low, high]: judge scores outside this range are discarded. None uses [0.0, 1.0]
+    # with the built-in evaluation template and no bounds with a custom one.
+    llm_score_bounds: Optional[List[float]] = None
+    # Remove comments and docstrings from Python candidates before judging them.
+    llm_feedback_strip_comments: bool = False
 
     # Artifact handling
     enable_artifacts: bool = True
@@ -437,6 +458,47 @@ class EvaluatorConfig:
     # (only applied when its signature accepts them; see openevolve.evaluator).
     # Settable via YAML ('evaluator.evaluator_args') or the --evaluator-args CLI flag.
     evaluator_args: Optional[Dict[str, Any]] = None
+
+    # Optional override for the ProcessParallelController's submission-to-result
+    # deadline (seconds, positive and finite). Replaces the derived watchdog
+    # estimate entirely, including its queue allowance and buffer (issue #676).
+    # Appended last so existing positional EvaluatorConfig(...) calls keep
+    # their meaning.
+    result_timeout: Optional[float] = None
+
+    def __post_init__(self):
+        if self.result_timeout is not None:
+            validate_result_timeout(self.result_timeout)
+
+        bounds = self.llm_score_bounds
+        if bounds is not None:
+            if (
+                not isinstance(bounds, (list, tuple))
+                or len(bounds) != 2
+                or any(isinstance(b, bool) or not isinstance(b, (int, float)) for b in bounds)
+                or any(math.isnan(b) for b in bounds)
+                or bounds[0] > bounds[1]
+            ):
+                raise ValueError(
+                    "evaluator.llm_score_bounds must be null or [low, high] with low <= high, "
+                    f"got {bounds!r}"
+                )
+            self.llm_score_bounds = [float(b) for b in bounds]
+
+
+def validate_result_timeout(value) -> float:
+    """Validate an evaluator.result_timeout override (issue #676).
+
+    Rejects booleans, non-numbers, and non-finite or non-positive values.
+    Used both at EvaluatorConfig construction and when the controller freezes
+    the run budget, since the config is mutable after construction.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("evaluator.result_timeout must be a positive finite number of seconds")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("evaluator.result_timeout must be a positive finite number of seconds")
+    return value
 
 
 @dataclass
@@ -496,12 +558,21 @@ class Config:
 
     # Parallel controller settings
     max_tasks_per_child: Optional[int] = None
+    max_total_tokens: Optional[int] = None
+
+    def __post_init__(self):
+        self.validate_token_budget()
+
+    def validate_token_budget(self) -> None:
+        limit = self.max_total_tokens
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("max_total_tokens must be a positive integer or null")
 
     @classmethod
     def from_yaml(cls, path: Union[str, Path]) -> "Config":
         """Load configuration from a YAML file"""
         config_path = Path(path).resolve()
-        with open(config_path, "r") as f:
+        with open(config_path, "r", encoding="utf-8") as f:
             config_dict = yaml.safe_load(f)
         config = cls.from_dict(config_dict)
 

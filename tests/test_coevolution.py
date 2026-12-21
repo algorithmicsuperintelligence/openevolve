@@ -196,7 +196,7 @@ class TestCoevolution(unittest.TestCase):
             generate.assert_not_called()
         self.assertEqual((self.output / "coevolution.json").read_bytes(), before)
 
-    def test_drops_stale_artifacts_and_prompts(self):
+    def test_drops_stale_artifacts_prompts_and_parent_metrics(self):
         with patch("openevolve.coevolution.OpenEvolve.run", self.evolve):
             self.run_competition(rounds=1)
         checkpoint = self.output / "coevolution.json"
@@ -205,6 +205,7 @@ class TestCoevolution(unittest.TestCase):
             p.update(
                 artifacts_json='{"old_score": 999}', artifact_dir="/old", prompts={"old": "score"}
             )
+            p["metadata"]["parent_metrics"] = {"combined_score": 999}
         checkpoint.write_text(json.dumps(state))
 
         async def inspect(engine, iterations):
@@ -212,6 +213,7 @@ class TestCoevolution(unittest.TestCase):
                 self.assertIsNone(p.artifacts_json)
                 self.assertIsNone(p.artifact_dir)
                 self.assertIsNone(p.prompts)
+                self.assertNotIn("parent_metrics", p.metadata)
             return await TestCoevolution.evolve(engine, iterations)
 
         with patch("openevolve.coevolution.OpenEvolve.run", inspect):

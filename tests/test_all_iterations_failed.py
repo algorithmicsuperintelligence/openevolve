@@ -42,6 +42,17 @@ def _error_future(iteration, error="LLM generation failed: Connection error."):
     return future
 
 
+def _pre_rejected_future(iteration):
+    future = MagicMock()
+    future.done.return_value = True
+    future.result.return_value = SerializableResult(
+        error="Candidate rejected by pre-evaluation novelty check",
+        iteration=iteration,
+        rejected_pre_eval=True,
+    )
+    return future
+
+
 def _child_future(iteration, island_id):
     future = MagicMock()
     future.done.return_value = True
@@ -136,6 +147,15 @@ class TestControllerCountsCandidates(unittest.TestCase):
         )
 
         self.assertFalse(controller.produced_no_candidates)
+
+    def test_pre_eval_rejections_are_not_failures(self):
+        """Novelty-rejected candidates were generated; not a dead LLM endpoint"""
+        controller = self._run(lambda i, island: _pre_rejected_future(i))
+
+        self.assertFalse(controller.produced_no_candidates)
+        self.assertEqual(controller.successful_iterations, 0)
+        self.assertEqual(controller.pre_eval_rejected_iterations, 4)
+        self.assertIsNone(controller.last_iteration_error)
 
 
 class TestOpenEvolveRunFailsWithoutCandidates(unittest.TestCase):

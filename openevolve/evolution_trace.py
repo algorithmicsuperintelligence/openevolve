@@ -5,13 +5,17 @@ This module provides functionality to log detailed traces of program evolution,
 capturing state-action-reward transitions for RL training and analysis.
 """
 
+import base64
 import json
 import logging
+import math
 import time
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+
+import numpy as np
 
 from openevolve.utils.trace_export_utils import (
     append_trace_jsonl,
@@ -20,6 +24,32 @@ from openevolve.utils.trace_export_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _json_safe_artifacts(value: Any) -> Any:
+    """Recursively normalize bytes and numpy payloads inside trace artifacts.
+
+    EvaluationResult.artifacts is Dict[str, Union[str, bytes]] and is passed
+    unchanged to EvolutionTracer.log_trace(), so binary artifacts end up in the
+    trace. json.dump() rejects bytes, which made every JSON/JSONL (and HDF5 dict)
+    export raise TypeError. Use the same {"__bytes__": base64} encoding that the
+    database uses for checkpoints, so the payload stays lossless.
+
+    Evaluators also attach numpy payloads (grids, per-case scores) despite the
+    type hint. Those are not JSON serializable either, and log_trace() swallows
+    the resulting TypeError, silently stopping tracing for the rest of the run.
+    """
+    if isinstance(value, np.generic):
+        return _json_safe_artifacts(value.item())
+    if isinstance(value, np.ndarray):
+        return _json_safe_artifacts(value.tolist())
+    if isinstance(value, bytes):
+        return {"__bytes__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, dict):
+        return {key: _json_safe_artifacts(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_artifacts(item) for item in value]
+    return value
 
 
 @dataclass
@@ -46,18 +76,33 @@ class EvolutionTrace:
     metadata: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert trace to dictionary format"""
-        return {k: v for k, v in asdict(self).items() if v is not None}
+        """Convert trace to dictionary format, JSON-safe for binary artifacts."""
+        trace = {k: v for k, v in asdict(self).items() if v is not None}
+        if trace.get("artifacts") is not None:
+            trace["artifacts"] = _json_safe_artifacts(trace["artifacts"])
+        return trace
 
     def calculate_improvement(self) -> Dict[str, float]:
         """Calculate improvement deltas between parent and child metrics"""
+        import math
+
         improvement = {}
         for key in self.child_metrics:
             if key in self.parent_metrics:
                 parent_val = self.parent_metrics[key]
                 child_val = self.child_metrics[key]
-                if isinstance(parent_val, (int, float)) and isinstance(child_val, (int, float)):
-                    improvement[key] = child_val - parent_val
+                if (
+                    isinstance(parent_val, (int, float))
+                    and isinstance(child_val, (int, float))
+                    and not isinstance(parent_val, bool)
+                    and not isinstance(child_val, bool)
+                ):
+                    try:
+                        delta = float(child_val) - float(parent_val)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                    if math.isfinite(delta):
+                        improvement[key] = delta
         return improvement
 
 
@@ -459,13 +504,20 @@ def extract_evolution_trace_from_checkpoint(
             trace.parent_code = parent.get("code", "")
             trace.child_code = prog.get("code", "")
 
-        # Add prompts if available and requested
+        # Add prompts if available and requested. Checkpointed programs store them
+        # as {template_key: {"system", "user", "responses"}}; take the template
+        # entry for this iteration.
         if include_prompts:
-            # Check for prompt data in the program
-            if "prompts" in prog:
-                # Prompts might be stored in the program data
-                trace.prompt = prog["prompts"].get("prompt")
-                trace.llm_response = prog["prompts"].get("response")
+            prompts = prog.get("prompts") or {}
+            for prompt_data in prompts.values():
+                if not isinstance(prompt_data, dict):
+                    continue
+                trace.prompt = {
+                    key: prompt_data[key] for key in ("system", "user") if key in prompt_data
+                } or None
+                responses = prompt_data.get("responses") or []
+                trace.llm_response = responses[0] if responses else None
+                break
 
         # Calculate improvement
         trace.improvement_delta = trace.calculate_improvement()
@@ -579,10 +631,18 @@ def extract_full_lineage_traces(
                     if metric in parent["metrics"]:
                         parent_val = parent["metrics"][metric]
                         child_val = child["metrics"][metric]
-                        if isinstance(parent_val, (int, float)) and isinstance(
-                            child_val, (int, float)
+                        if (
+                            isinstance(parent_val, (int, float))
+                            and isinstance(child_val, (int, float))
+                            and not isinstance(parent_val, bool)
+                            and not isinstance(child_val, bool)
                         ):
-                            improvement_deltas[metric] = child_val - parent_val
+                            try:
+                                delta = float(child_val) - float(parent_val)
+                            except (ValueError, TypeError, OverflowError):
+                                continue
+                            if math.isfinite(delta):
+                                improvement_deltas[metric] = delta
 
             improvement = {
                 "step": i,

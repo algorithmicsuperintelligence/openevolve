@@ -152,6 +152,9 @@ async def main_async() -> int:
         # Apply command-line overrides
         if args.api_base:
             config.llm.api_base = args.api_base
+            # Models already got their api_base from the config file when it was
+            # loaded, and requests use the per-model value
+            config.llm.update_model_params({"api_base": args.api_base}, overwrite=True)
             print(f"Using API base: {config.llm.api_base}")
 
         if args.primary_model:
@@ -221,7 +224,7 @@ async def main_async() -> int:
         print(f"Best program metrics:")
         for name, value in best_program.metrics.items():
             # Handle mixed types: format numbers as floats, others as strings
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 print(f"  {name}: {value:.4f}")
             else:
                 print(f"  {name}: {value}")
