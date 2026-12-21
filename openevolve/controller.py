@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import signal
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -504,8 +505,11 @@ class OpenEvolve:
 
                 signal.signal(signal.SIGINT, force_exit_handler)
 
-            signal.signal(signal.SIGINT, signal_handler)
-            signal.signal(signal.SIGTERM, signal_handler)
+            # Library callers can run evolution in a thread pool. Python allows
+            # only the main thread to install process signal handlers.
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGINT, signal_handler)
+                signal.signal(signal.SIGTERM, signal_handler)
 
             self.parallel_controller.start()
 
