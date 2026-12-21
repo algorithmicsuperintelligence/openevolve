@@ -463,13 +463,8 @@ def evaluate(program_path):
 
     for input_val, expected in TEST_CASES:
         try:
-            # Handle case where input is a list/mutable - make a copy
-            if isinstance(input_val, list):
-                test_input = input_val.copy()
-            else:
-                test_input = input_val
-
-            result = evolved_func(test_input)
+            # Workers reuse TEST_CASES, so isolate even nested mutations between candidates.
+            result = evolved_func(copy.deepcopy(input_val))
             if result == expected:
                 correct += 1
             else:

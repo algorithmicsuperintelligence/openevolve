@@ -181,6 +181,30 @@ def test():
             self.assertEqual(result.best_score, 1.0)
             mock_async.assert_called_once()
 
+    def test_evolve_function_isolates_inputs_between_candidates(self):
+        def solve(x):
+            return x
+
+        identity = Path(self.temp_dir) / "identity.py"
+        identity.write_text("def solve(x): return x\n", encoding="utf-8")
+        for value, expected, mutation in [
+            ([[2, 1]], [[1, 2]], "x[0].sort()"),
+            ({"n": 0}, {"n": 1}, "x['n'] = 1"),
+        ]:
+            with self.subTest(value=value):
+                mutator = Path(self.temp_dir) / f"mutate_{type(value).__name__}.py"
+                mutator.write_text(f"def solve(x):\n    {mutation}\n    return x\n", encoding="utf-8")
+                with unittest.mock.patch("openevolve.api.run_evolution") as run:
+                    evolve_function(solve, [(value, expected)], iterations=1)
+
+                # A worker loads the evaluator once and reuses it for each candidate.
+                namespace = {}
+                exec(run.call_args.kwargs["evaluator"], namespace)
+                evaluate = namespace["evaluate"]
+                self.assertEqual(evaluate(str(identity))["combined_score"], 0.0)
+                self.assertEqual(evaluate(str(mutator))["combined_score"], 1.0)
+                self.assertEqual(evaluate(str(identity))["combined_score"], 0.0)
+
     def test_evolve_function_evaluator_works_in_subprocess(self):
         """Test that evolve_function generates an evaluator that works in a subprocess.
 
