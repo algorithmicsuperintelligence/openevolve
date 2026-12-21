@@ -89,6 +89,12 @@ resuming with 480,000 tokens used leaves 20,000 under the limit above. If the
 checkpoint has already reached the limit, raise or remove it to continue.
 Older checkpoints without usage start at zero and log a warning when a limit is set.
 
+The same checkpoints also split the total by where the call was made: `proposal`
+(generation), `evaluator` (LLM feedback) and `novelty` (the novelty judge). The end of
+a run logs this split with an `other` share, which is usage no call site tagged. Usage
+restored from a checkpoint saved before the split shows up as `other`. The split is for
+reporting only. The budget compares the total.
+
 ## Command-Line Options
 
 ```bash

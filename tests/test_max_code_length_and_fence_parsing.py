@@ -93,6 +93,7 @@ class TestMaxCodeLengthDiagnostics(unittest.IsolatedAsyncioTestCase):
                     self.artifacts = None
                     self.iteration_time = 0.01
                     self.token_usage = None
+                    self.usage_by_source = None
                     self.evolution_mode = "diff"
 
             futures = []

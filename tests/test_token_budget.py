@@ -105,6 +105,74 @@ class TestTokenBudget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.token_usage["total_tokens"], 13)
         self.assertEqual(self.db.token_usage["calls"], 3)
 
+    async def test_usage_by_source(self):
+        self.config.max_total_tokens = None
+        self.db.novelty_llm = Mock()
+        self.db.novelty_llm.take_usage.return_value = {"total_tokens": 5, "calls": 1}
+        first, second = Future(), Future()
+        # 2 of this candidate's 9 tokens are not tagged, so they count as "other".
+        tagged = self.candidate(1, 9, 0.8)
+        tagged.usage_by_source = {
+            "proposal": {"total_tokens": 4},
+            "evaluator": {"total_tokens": 3, "calls": 1},
+            "unknown": {"total_tokens": 50},
+        }
+        first.set_result(tagged)
+        second.set_result(
+            SerializableResult(
+                error="bad diff",
+                iteration=2,
+                token_usage={"total_tokens": 3},
+                usage_by_source={"proposal": {"total_tokens": 3}},
+            )
+        )
+        with (
+            patch.object(self.pool, "_submit_iteration", side_effect=[first, second]),
+            self.assertLogs("openevolve.process_parallel", level="INFO") as logs,
+        ):
+            await self.pool.run_evolution(1, 2)
+        self.assertEqual(self.db.token_usage["total_tokens"], 17)
+        by_source = self.db.token_usage_by_source
+        self.assertEqual(
+            {k: v["total_tokens"] for k, v in by_source.items()},
+            {
+                "proposal": 7,
+                "evaluator": 3,
+                "novelty": 5,
+            },
+        )
+        self.assertEqual(
+            {k: v["calls"] for k, v in by_source.items()},
+            {
+                "proposal": 2,
+                "evaluator": 1,
+                "novelty": 1,
+            },
+        )
+        self.assertIn(
+            "Tokens by source: proposal=7, evaluator=3, novelty=5, other=2", " ".join(logs.output)
+        )
+
+    async def test_usage_by_source_survives_resume(self):
+        self.db.token_usage_by_source["novelty"]["total_tokens"] = 6
+        with tempfile.TemporaryDirectory() as directory:
+            self.db.save(directory, 1)
+            restored = ProgramDatabase(self.config.database)
+            restored.load(directory)
+            self.assertEqual(restored.token_usage_by_source, self.db.token_usage_by_source)
+            path = Path(directory) / "metadata.json"
+            metadata = json.loads(path.read_text())
+            # A checkpoint saved before the split starts every counter at zero.
+            del metadata["token_usage_by_source"]
+            path.write_text(json.dumps(metadata))
+            restored.load(directory)
+            self.assertEqual(restored.token_usage_by_source["novelty"]["total_tokens"], 0)
+            for invalid in (None, [], {"proposal": 3}, {"novelty": {"total_tokens": -1}}):
+                metadata["token_usage_by_source"] = invalid
+                path.write_text(json.dumps(metadata))
+                with self.assertRaisesRegex(ValueError, "token_usage_by_source"):
+                    restored.load(directory)
+
     async def test_timeout_during_drain(self):
         first, second = Future(), Future()
         first.set_result(
