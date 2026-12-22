@@ -142,6 +142,23 @@ class TestNumpyCascadeMetrics(unittest.TestCase):
         self.assertIs(type(metrics["count"]), float)
         self.assertEqual(metrics["combined_score"], 0.0)
 
+    def test_finite_fallback_average_controls_stage_two(self):
+        stages = (
+            "def evaluate_stage1(program_path):\n"
+            "    return {'a': 1e308, 'b': 1e308}\n"
+            "def evaluate_stage2(program_path):\n"
+            "    return {'evaluated_stage_two': 1.0}\n"
+            "def evaluate(program_path):\n"
+            "    return evaluate_stage1(program_path)\n"
+        )
+        for threshold, expected in [(1.5e308, False), (1e308, True)]:
+            with self.subTest(threshold=threshold):
+                evaluator = make_evaluator(
+                    stages, cascade_evaluation=True, cascade_thresholds=[threshold]
+                )
+                metrics = asyncio.run(evaluator.evaluate_program(PROGRAM, "fallback-average"))
+                self.assertEqual("evaluated_stage_two" in metrics, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
