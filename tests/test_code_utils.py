@@ -75,6 +75,24 @@ class TestCodeUtils(unittest.TestCase):
             with self.subTest(language=language):
                 self.assertEqual(extract_code_language(source), language)
 
+    def test_extract_code_language_cpp_classes(self):
+        sources = [
+            "#include <vector>\nclass Fast : public Solver {\npublic:\n    int run() { return 1; }\n};",
+            "#include <iostream>\nclass Solver\n{\npublic:\n    int run();\n};",
+            '#include "solver.hpp"\nclass Solver final {\npublic:\n    int run() { return 1; }\n};',
+            "#include <memory>\nclass Helper;\nint main() { return 0; }",
+            "class Fast : public Solver {\npublic:\n    int run() { return 1; }\n};",
+            "template <typename T>\nclass Box {\npublic:\n    T value;\n};",
+        ]
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(extract_code_language(source), "cpp")
+
+        self.assertEqual(
+            extract_code_language("# include notes\ndef solve():\n    return 1"),
+            "python",
+        )
+
     def test_extract_code_language_rust_items(self):
         sources = [
             "use std::cmp::Ordering;\nconst LIMIT: usize = 16;\nfn main() {}",
