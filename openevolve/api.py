@@ -2,6 +2,7 @@
 High-level API for using OpenEvolve as a library
 """
 
+import ast
 import asyncio
 import inspect
 import os
@@ -371,6 +372,37 @@ def evaluate(program_path):
 # Additional helper functions for common use cases
 
 
+def _mark_python_body(source: str) -> str:
+    """Keep the definition header outside the editable region."""
+    if "EVOLVE-BLOCK-START" in source:
+        return source
+
+    definition = ast.parse(source).body[0]
+    if not isinstance(definition, (ast.FunctionDef, ast.ClassDef)):
+        raise ValueError("Expected a Python function or class definition")
+    first = definition.body[0]
+    decorators = getattr(first, "decorator_list", [])
+    start = min([first.lineno, *(decorator.lineno for decorator in decorators)]) - 1
+    end = definition.end_lineno
+    assert end is not None
+    lines = source.split("\n")
+    line = lines[start].encode("utf-8")
+    prefix = line[: first.col_offset].decode("utf-8")
+    if prefix.strip():
+        # A same-line suite needs a new line so the markers can enclose it.
+        indent = " " * 4
+        body = line[first.col_offset :].decode("utf-8")
+        lines[start : start + 1] = [prefix.rstrip(), indent + body]
+        start += 1
+        end += 1
+    else:
+        indent = prefix
+
+    lines.insert(end, f"{indent}# EVOLVE-BLOCK-END")
+    lines.insert(start, f"{indent}# EVOLVE-BLOCK-START")
+    return "\n".join(lines)
+
+
 def evolve_function(
     func: Callable, test_cases: List[Tuple[Any, Any]], iterations: int = 100, **kwargs
 ) -> EvolutionResult:
@@ -407,27 +439,8 @@ def evolve_function(
     """
 
     # Get function source code
-    func_source = textwrap.dedent(inspect.getsource(func))
+    func_source = _mark_python_body(textwrap.dedent(inspect.getsource(func)))
     func_name = func.__name__
-
-    # Ensure the function source has evolution markers
-    if "EVOLVE-BLOCK-START" not in func_source:
-        # Try to add markers around the function body
-        lines = func_source.split("\n")
-        func_def_line = next(i for i, line in enumerate(lines) if line.strip().startswith("def "))
-
-        # Find the end of the function (simplified approach)
-        indent = len(lines[func_def_line]) - len(lines[func_def_line].lstrip())
-        func_end = len(lines)
-        for i in range(func_def_line + 1, len(lines)):
-            if lines[i].strip() and (len(lines[i]) - len(lines[i].lstrip())) <= indent:
-                func_end = i
-                break
-
-        # Insert evolution markers
-        lines.insert(func_def_line + 1, " " * (indent + 4) + "# EVOLVE-BLOCK-START")
-        lines.insert(func_end + 1, " " * (indent + 4) + "# EVOLVE-BLOCK-END")
-        func_source = "\n".join(lines)
 
     # Create a self-contained evaluator as a code string so it works in subprocesses.
     # Closure-based evaluators fail with process-based parallelism because subprocess
@@ -530,21 +543,7 @@ def evolve_algorithm(
     """
 
     # Get class source code
-    class_source = textwrap.dedent(inspect.getsource(algorithm_class))
-
-    # Ensure the class has evolution markers
-    if "EVOLVE-BLOCK-START" not in class_source:
-        lines = class_source.split("\n")
-        # Find class definition
-        class_def_line = next(
-            i for i, line in enumerate(lines) if line.strip().startswith("class ")
-        )
-
-        # Add evolution markers around the class body
-        indent = len(lines[class_def_line]) - len(lines[class_def_line].lstrip())
-        lines.insert(class_def_line + 1, " " * (indent + 4) + "# EVOLVE-BLOCK-START")
-        lines.append(" " * (indent + 4) + "# EVOLVE-BLOCK-END")
-        class_source = "\n".join(lines)
+    class_source = _mark_python_body(textwrap.dedent(inspect.getsource(algorithm_class)))
 
     # Create a self-contained evaluator as a code string so it works in subprocesses.
     class_name = algorithm_class.__name__

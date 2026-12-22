@@ -15,6 +15,7 @@ from openevolve.api import (
     evolve_algorithm,
     evolve_function,
 )
+from openevolve.utils.code_utils import enforce_evolve_blocks, parse_evolve_blocks
 
 
 def top_level_double(value):
@@ -77,6 +78,7 @@ class TestGeneratedCandidateSource(unittest.TestCase):
         self.assertNotIn("error", metrics)
         if not algorithm:
             self.assertEqual(metrics["tests_passed"], 2)
+        return source
 
     def test_nested_function(self):
         def double(value):
@@ -124,3 +126,41 @@ class TestGeneratedCandidateSource(unittest.TestCase):
 
     def test_top_level_class(self):
         self.assert_generated_candidate_scores(TopLevelSum, algorithm=True)
+
+    def test_multiline_function_keeps_signature_outside_evolution(self):
+        def double(
+            value: int,
+        ) -> int:
+            return value * 2
+
+        source = self.assert_generated_candidate_scores(double)
+        [(_, _, block)] = parse_evolve_blocks(source)
+        self.assertEqual(block.strip(), "return value * 2")
+        proposed = source.replace("value: int,", "removed: int,").replace(
+            "return value * 2", "return value + value"
+        )
+        safe = enforce_evolve_blocks(source, proposed)
+        self.assertIn("value: int,", safe)
+        self.assertIn("return value + value", safe)
+
+    def test_multiline_class_keeps_base_outside_evolution(self):
+        class Sum(
+            object,
+        ):
+            def process(self, values):
+                return sum(values)
+
+        source = self.assert_generated_candidate_scores(Sum, algorithm=True)
+        [(_, _, block)] = parse_evolve_blocks(source)
+        self.assertTrue(block.strip().startswith("def process"))
+        self.assertNotIn("object,", block)
+
+    def test_inline_body_has_an_editable_block(self):
+        # inspect.getsource sees the one-line suite before the formatter rewrites it.
+        with patch(
+            "openevolve.api.inspect.getsource",
+            return_value="def top_level_double(value): return 2 * value\n",
+        ):
+            source = self.assert_generated_candidate_scores(top_level_double)
+        [(_, _, block)] = parse_evolve_blocks(source)
+        self.assertEqual(block.strip(), "return 2 * value")
