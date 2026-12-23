@@ -2,11 +2,11 @@
 Prompt templates for OpenEvolve
 """
 
-import os
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Dict, List, Optional, Union, Any
+from typing import Any, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -187,15 +187,14 @@ class TemplateManager:
 
         # 1. Load defaults
         self._load_from_directory(self.default_dir)
+        self._defaults = self.templates.copy()
 
         # 2. Override with custom templates (if provided)
         if self.custom_dir:
             if self.custom_dir.exists():
                 self._load_from_directory(self.custom_dir)
             else:
-                logger.warning(
-                    f"Custom template directory does not exist, using default prompt."
-                )
+                logger.warning(f"Custom template directory does not exist, using default prompt.")
 
     def _load_from_directory(self, directory: Path) -> None:
         """Load all templates and fragments from a directory"""
@@ -214,6 +213,10 @@ class TemplateManager:
             with open(fragments_file, "r", encoding="utf-8") as f:
                 loaded_fragments = json.load(f)
                 self.fragments.update(loaded_fragments)
+
+    def is_default(self, name: str) -> bool:
+        """Whether a template still has its bundled content."""
+        return name in self._defaults and self.templates[name] == self._defaults[name]
 
     def get_template(self, name: str) -> str:
         """Get a template by name"""
