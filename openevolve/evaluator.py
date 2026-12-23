@@ -32,7 +32,11 @@ from openevolve.prompt.sampler import PromptSampler
 from openevolve.prompt.templates import TemplateManager
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.utils.format_utils import format_metrics_safe
-from openevolve.utils.metrics_utils import get_fitness_score, is_failed_evaluation
+from openevolve.utils.metrics_utils import (
+    get_fitness_score,
+    is_failed_evaluation,
+    safe_numeric_average,
+)
 
 # Scale the built-in evaluation template asks the judge to use.
 BUILTIN_LLM_SCORE_BOUNDS = (0.0, 1.0)
@@ -1221,8 +1225,8 @@ class Evaluator:
         # feature_dimensions (matching get_fitness_score so behavioral coordinates
         # such as complexity or prompt_length do not skew cascade stage gating).
         feature_dims = set(self._get_feature_dimensions())
-        fitness_metrics = []
-        all_numeric_metrics = []
+        fitness_metrics = {}
+        all_numeric_metrics = {}
         for name, value in metrics.items():
             # Flags are metadata, not scores (bool is a subclass of int).
             if name != "error" and isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -1232,15 +1236,15 @@ class Evaluator:
                     logger.warning(f"Skipping non-numeric metric: {name}={value}")
                     continue
                 if not math.isnan(fval):
-                    all_numeric_metrics.append(fval)
+                    all_numeric_metrics[name] = fval
                     if name not in feature_dims:
-                        fitness_metrics.append(fval)
+                        fitness_metrics[name] = fval
 
         valid_metrics = fitness_metrics if fitness_metrics else all_numeric_metrics
         if not valid_metrics:
             return False
 
-        avg_score = sum(valid_metrics) / len(valid_metrics)
+        avg_score = safe_numeric_average(valid_metrics)
         return avg_score >= threshold
 
     async def evaluate_multiple(
