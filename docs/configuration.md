@@ -369,7 +369,8 @@ already shown in the top or diverse sections. A zero limit skips the hook.
 
 Parent selection can use epsilon-lexicase selection (La Cava et al.,
 [arXiv:1905.13266](https://arxiv.org/abs/1905.13266)) instead of the default
-exploration/exploitation/random sampler. Cases are shuffled with an isolated
+sampler (uniform-random island exploration, archive-elite exploitation, and
+fitness-weighted draws). Cases are shuffled with an isolated
 RNG and candidates are filtered case by case: a candidate passes when its
 error is within epsilon of the best error among the survivors, so
 specialists on hard cases can become parents even with a mediocre aggregate
@@ -402,20 +403,43 @@ programs of the requested island. Missing, boolean, non-numeric, NaN, or
 infinite values count as worst and are filtered out on informative cases; a
 case with no finite values among survivors is skipped; when no case can
 discriminate, the parent is drawn uniformly from the island. Ties pass the
-filter and are broken uniformly with the isolated RNG. Empty islands fall
-back to the default path. The selector's RNG state is saved in checkpoints,
-so resuming with the same configuration continues the selection sequence.
+filter and are broken uniformly with the isolated RNG.
+
+Fallback convention: an island with no usable programs — empty, or every
+reference stale — falls back to the default global sampling rules
+(exploration/exploitation/weighted) **without** custom parent selection, so
+neither the hook nor the built-in selector ever picks a parent from a
+different island. The `select_parent` hook is never invoked with an empty
+candidate set. With the feature disabled, the empty-island fallback and its
+random sequence are exactly the legacy behavior.
+
+Numeric semantics: integer metric values are kept exact, and a case whose
+finite errors include any integer is compared with exact rational arithmetic
+(no float64 rounding or overflow, even for values such as `10**400`).
+Float-only cases use float arithmetic with an overflow-safe median midpoint;
+a threshold that overflows to infinity keeps all finite-error candidates.
+The selector's RNG state is saved in checkpoints and validated on load
+(version, 625 unsigned 32-bit words, non-degenerate vector); corrupt state
+raises `ValueError`, and old checkpoints without the state load fine.
+Resuming with the same configuration continues the selection sequence.
 Fixed epsilon is in raw metric units — prefer `mad` when metric scales differ
 widely.
+
+`lexicase_selection` is the last field of `DatabaseConfig`, so existing
+positional `DatabaseConfig(...)` calls keep their original field meanings.
 
 For custom logic, `PopulationStrategy(select_parent=...)` overrides the
 built-in selector. The hook receives the detached `PopulationSnapshot` and
 the requested island index and must return one existing program ID from that
 island; invalid returns raise `ValueError`. Like `select_inspirations`, it
-runs against a full population snapshot, so prefer the config-driven
-selector (which reads only the listed case metrics) for large populations.
+runs against a full population snapshot (a deepcopy of the population per
+call), so prefer the config-driven selector — which reads only the listed
+case metrics and copies nothing — for large populations.
 See `examples/lexicase_parent_selection/` for a runnable example, including
-an offline demo that needs no API key.
+an offline demo and the full paired-seed experiment harness. The example
+keeps holdout metrics out of the search entirely: its evaluator returns
+training metrics only, and holdout cases are scored separately after the run
+(`evaluate_holdout`), never feeding prompts, selection, or stopping.
 
 ## Artifacts
 

@@ -6,24 +6,51 @@ among the survivors. "fixed" uses one epsilon in raw metric units; "mad"
 recomputes epsilon per case as the median absolute deviation of the surviving
 candidates' finite errors (the paper's dynamic automatic-epsilon variant).
 Only the explicitly configured case metrics are read.
+
+Numeric semantics: missing, boolean, non-numeric and non-finite values count
+as worst. Integer metric values are kept exact (no float64 rounding), and a
+case whose finite errors include any integer is compared with exact rational
+arithmetic so large integers neither overflow nor lose precision. Float-only
+cases use float arithmetic with an overflow-safe midpoint; a threshold that
+overflows to infinity keeps all finite-error candidates.
 """
 
 import math
 import random
-from statistics import median
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from fractions import Fraction
+from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
 from openevolve.config import LexicaseSelectionConfig
 
 
-def _finite_error(value: Any, direction: str) -> float:
-    """Signed error for one case; missing, bool, non-numeric or non-finite -> inf."""
+def _case_error(value: Any, direction: str) -> Optional[Union[int, float]]:
+    """Signed error for one case; None for missing/bool/non-numeric/non-finite.
+
+    Integers are returned unchanged (exact); floats are validated for
+    finiteness. No float conversion of integers happens here, so values
+    outside the float64 range (e.g. 10**400) remain usable and exact.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return math.inf
-    value = float(value)
-    if not math.isfinite(value):
-        return math.inf
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value if direction == "min" else -value
+
+
+def _median(values: Sequence[Any]) -> Any:
+    """Median with an overflow-safe midpoint for even-length inputs.
+
+    ``lo / 2 + hi / 2`` cannot overflow for finite floats (each half is at
+    most half the max magnitude), unlike ``(lo + hi) / 2``. For Fractions the
+    same expression is exact.
+    """
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    lo, hi = ordered[mid - 1], ordered[mid]
+    return lo / 2 + hi / 2
 
 
 class EpsilonLexicaseSelector:
@@ -61,22 +88,29 @@ class EpsilonLexicaseSelector:
         survivors = candidates
         for metric, direction in case_order:
             errors = {
-                pid: _finite_error(candidate_metrics[pid].get(metric), direction)
-                for pid in survivors
+                pid: _case_error(candidate_metrics[pid].get(metric), direction) for pid in survivors
             }
-            finite = [e for e in errors.values() if math.isfinite(e)]
+            finite = [e for e in errors.values() if e is not None]
             if not finite:
                 # No survivor has a usable value: the case cannot discriminate.
                 continue
+            if any(isinstance(e, int) for e in finite):
+                # Exact rational arithmetic: integers (however large) compare
+                # without float64 rounding or overflow. Fraction(float) is the
+                # exact binary value, so mixed int/float cases stay exact too.
+                finite = [Fraction(e) for e in finite]
+                fixed_epsilon = Fraction(self.epsilon)
+            else:
+                fixed_epsilon = self.epsilon
             best = min(finite)
             if self.epsilon_mode == "mad":
-                center = median(finite)
-                epsilon = median([abs(e - center) for e in finite])
+                center = _median(finite)
+                epsilon = _median([abs(e - center) for e in finite])
             else:
-                epsilon = self.epsilon
+                epsilon = fixed_epsilon
             threshold = best + epsilon
             survivors = [
-                pid for pid in survivors if math.isfinite(errors[pid]) and errors[pid] <= threshold
+                pid for pid in survivors if errors[pid] is not None and errors[pid] <= threshold
             ]
             if len(survivors) == 1:
                 return survivors[0]
@@ -87,7 +121,32 @@ class EpsilonLexicaseSelector:
         return self.rng.getstate()
 
     def set_state(self, state: Sequence[Any]) -> None:
-        # JSON round-trips turn the state tuples into lists; the C RNG
-        # requires tuples.
-        version, internal, gauss_next = state
-        self.rng.setstate((version, tuple(internal), gauss_next))
+        """Restore a checkpointed RNG state; any corrupt input raises ValueError.
+
+        Validates the MT19937 layout (version 3, 625 unsigned 32-bit words,
+        float-or-None gauss cache) before handing it to the C RNG, so negative
+        or oversized words cannot leak OverflowError, and rejects the
+        degenerate all-zero state vector. JSON round-trips turn tuples into
+        lists; the C RNG requires tuples.
+        """
+        try:
+            version, internal, gauss_next = state
+        except (TypeError, ValueError):
+            raise ValueError("lexicase RNG state must be (version, internal, gauss_next)") from None
+        if version != 3:
+            raise ValueError(f"lexicase RNG state version must be 3, got {version!r}")
+        if not isinstance(internal, (list, tuple)) or len(internal) != 625:
+            raise ValueError("lexicase RNG state vector must have 625 entries")
+        for word in internal:
+            if isinstance(word, bool) or not isinstance(word, int) or not 0 <= word < 2**32:
+                raise ValueError("lexicase RNG state words must be integers in [0, 2**32)")
+        if not any(internal):
+            raise ValueError("lexicase RNG state vector must not be all zeros")
+        if gauss_next is not None and (
+            isinstance(gauss_next, bool) or not isinstance(gauss_next, float)
+        ):
+            raise ValueError("lexicase RNG gauss_next must be a float or null")
+        try:
+            self.rng.setstate((version, tuple(internal), gauss_next))
+        except (TypeError, ValueError, OverflowError, IndexError) as exc:
+            raise ValueError(f"invalid lexicase RNG state: {exc}") from exc

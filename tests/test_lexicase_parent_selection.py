@@ -750,5 +750,422 @@ class TestLexicaseControllerIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(getattr(ctx.exception, "_openevolve_strategy_error", False))
 
 
+# Field order of DatabaseConfig at upstream fd12748 (before lexicase existed).
+UPSTREAM_DATABASE_FIELD_ORDER = [
+    "db_path",
+    "in_memory",
+    "log_prompts",
+    "population_size",
+    "archive_size",
+    "num_islands",
+    "island_initial_programs",
+    "elite_selection_ratio",
+    "exploration_ratio",
+    "exploitation_ratio",
+    "diversity_metric",
+    "feature_dimensions",
+    "feature_bins",
+    "diversity_reference_size",
+    "migration_interval",
+    "migration_rate",
+    "random_seed",
+    "artifacts_base_path",
+    "artifact_size_threshold",
+    "cleanup_old_artifacts",
+    "artifact_retention_days",
+    "max_snapshot_artifacts",
+    "novelty_llm",
+    "embedding_model",
+    "embedding_api_base",
+    "similarity_threshold",
+]
+
+
+class TestDatabaseConfigPositionalCompatibility(unittest.TestCase):
+    """Old positional DatabaseConfig(...) calls must keep working (review blocker 2)."""
+
+    def test_upstream_field_order_preserved_lexicase_appended_last(self):
+        from dataclasses import fields
+
+        names = [f.name for f in fields(DatabaseConfig)]
+        self.assertEqual(names[: len(UPSTREAM_DATABASE_FIELD_ORDER)], UPSTREAM_DATABASE_FIELD_ORDER)
+        self.assertEqual(names[len(UPSTREAM_DATABASE_FIELD_ORDER) :], ["lexicase_selection"])
+
+    def test_legacy_eleven_positional_args(self):
+        # Exact call shape from the independent review (pre-fix: AttributeError).
+        config = DatabaseConfig(None, True, True, 1000, 100, 5, [], 0.1, 0.2, 0.7, "edit_distance")
+        self.assertEqual(config.diversity_metric, "edit_distance")
+        self.assertIsNone(config.lexicase_selection)
+        db = ProgramDatabase(config)
+        self.assertEqual(db.config.diversity_metric, "edit_distance")
+
+    def test_all_upstream_positional_args(self):
+        config = DatabaseConfig(
+            None,
+            True,
+            True,
+            1000,
+            100,
+            5,
+            [],
+            0.1,
+            0.2,
+            0.7,
+            "edit_distance",
+            ["complexity", "diversity"],
+            10,
+            20,
+            50,
+            0.1,
+            42,
+            None,
+            32 * 1024,
+            True,
+            30,
+            100,
+            None,
+            None,
+            None,
+            0.99,
+        )
+        self.assertEqual(config.diversity_metric, "edit_distance")
+        self.assertEqual(config.similarity_threshold, 0.99)
+        self.assertIsNone(config.lexicase_selection)
+        ProgramDatabase(config)
+
+    def test_lexicase_as_last_positional_arg(self):
+        lex = make_lexicase(cases=(("x", "min"),), mode="fixed", epsilon=0.0, seed=3)
+        config = DatabaseConfig(
+            None,
+            True,
+            True,
+            1000,
+            100,
+            5,
+            [],
+            0.1,
+            0.2,
+            0.7,
+            "edit_distance",
+            ["complexity", "diversity"],
+            10,
+            20,
+            50,
+            0.1,
+            42,
+            None,
+            32 * 1024,
+            True,
+            30,
+            100,
+            None,
+            None,
+            None,
+            0.99,
+            lex,
+        )
+        self.assertEqual(config.lexicase_selection, lex)
+        db = ProgramDatabase(config)
+        self.assertIsNotNone(db._lexicase_selector)
+
+    def test_positional_configs_worker_roundtrip_default_and_enabled(self):
+        from openevolve import process_parallel as pp
+
+        lex = make_lexicase(cases=(("x", "min"),), mode="fixed", epsilon=0.0, seed=3)
+        for lex_arg in (None, lex):
+            database = DatabaseConfig(
+                None,
+                True,
+                True,
+                1000,
+                100,
+                5,
+                [],
+                0.1,
+                0.2,
+                0.7,
+                "edit_distance",
+                ["complexity", "diversity"],
+                10,
+                20,
+                50,
+                0.1,
+                42,
+                None,
+                32 * 1024,
+                True,
+                30,
+                100,
+                None,
+                None,
+                None,
+                0.99,
+                lex_arg,
+            )
+            config = Config(database=database)
+            serialized = pp.ProcessParallelController._serialize_config(
+                Mock(config=config, file_suffix=".py"), config
+            )
+            saved = {
+                name: getattr(pp, name, None)
+                for name in ("_worker_config", "_worker_evaluation_file")
+            }
+            try:
+                pp._worker_init(serialized, "evaluator.py", {}, None, None)
+                rebuilt = pp._worker_config.database
+                self.assertEqual(rebuilt.diversity_metric, "edit_distance")
+                if lex_arg is None:
+                    self.assertIsNone(rebuilt.lexicase_selection)
+                else:
+                    self.assertIsInstance(rebuilt.lexicase_selection, LexicaseSelectionConfig)
+                    self.assertTrue(
+                        all(isinstance(c, LexicaseCase) for c in rebuilt.lexicase_selection.cases)
+                    )
+                    self.assertEqual(rebuilt.lexicase_selection, lex_arg)
+            finally:
+                for name, value in saved.items():
+                    setattr(pp, name, value)
+
+    def test_from_dict_default_and_enabled(self):
+        default = Config.from_dict({"database": {"num_islands": 2}})
+        self.assertIsNone(default.database.lexicase_selection)
+        enabled = Config.from_dict(
+            {
+                "database": {
+                    "lexicase_selection": {
+                        "cases": [{"metric": "x", "direction": "min"}],
+                        "epsilon_mode": "fixed",
+                        "epsilon": 0.0,
+                        "seed": 3,
+                    }
+                }
+            }
+        )
+        self.assertIsInstance(enabled.database.lexicase_selection, LexicaseSelectionConfig)
+
+
+class TestLexicaseNumericExtremes(unittest.TestCase):
+    """Overflow-safe and exact comparisons (review: ref.log / edge.log cases)."""
+
+    def selector(self, mode="mad", epsilon=0.0, direction="min", seed=0):
+        cfg = LexicaseSelectionConfig(
+            cases=[LexicaseCase("x", direction)],
+            epsilon_mode=mode,
+            epsilon=epsilon,
+            seed=seed,
+        )
+        return EpsilonLexicaseSelector(cfg)
+
+    def test_mad_median_overflow_safe(self):
+        # Pre-fix: median((1e308+1.6e308)/2) overflowed to inf and seed 0 picked b.
+        candidates = {"a": {"x": 1e308}, "b": {"x": 1.6e308}}
+        for seed in range(5):
+            self.assertEqual(self.selector(mode="mad", seed=seed).select(candidates), "a")
+
+    def test_mad_mixed_sign_extremes(self):
+        # max direction: errors -1.6e308 (a) and 1e308 (b); exact median -0.3e308,
+        # MAD 1.3e308, threshold -0.3e308 keeps only a.
+        candidates = {"a": {"x": 1.6e308}, "b": {"x": -1e308}}
+        for seed in range(5):
+            self.assertEqual(
+                self.selector(mode="mad", direction="max", seed=seed).select(candidates), "a"
+            )
+
+    def test_fixed_zero_large_int_precision(self):
+        # Pre-fix: float(2**53+1) == float(2**53) made the worse candidate tie.
+        candidates = {"a": {"x": 2**53}, "b": {"x": 2**53 + 1}}
+        for seed in range(5):
+            self.assertEqual(
+                self.selector(mode="fixed", epsilon=0.0, seed=seed).select(candidates), "a"
+            )
+
+    def test_huge_int_metrics_exact_no_overflow(self):
+        # Pre-fix: float(10**400) raised OverflowError.
+        candidates = {"a": {"x": 10**400}, "b": {"x": 10**400 + 1}}
+        for mode in ("fixed", "mad"):
+            for seed in range(3):
+                self.assertEqual(
+                    self.selector(mode=mode, epsilon=0.0, seed=seed).select(candidates), "a"
+                )
+
+    def test_huge_int_mixed_with_float(self):
+        candidates = {"a": {"x": 10**400}, "b": {"x": 1.0}}
+        self.assertEqual(self.selector(mode="fixed", epsilon=0.0).select(candidates), "b")
+
+    def test_max_direction_huge_int(self):
+        candidates = {"a": {"x": -(10**400)}, "b": {"x": -(10**400) - 1}}
+        self.assertEqual(
+            self.selector(mode="fixed", epsilon=0.0, direction="max").select(candidates), "a"
+        )
+
+    def test_float_threshold_overflow_keeps_finite_candidates(self):
+        candidates = {"a": {"x": 1.7e308}, "b": {"x": 1.5e308}}
+        sel = self.selector(mode="fixed", epsilon=1.7e308)
+        for _ in range(20):
+            self.assertIn(sel.select(candidates), ("a", "b"))
+        self.assertIn(self.selector(mode="mad").select(candidates), ("a", "b"))
+
+
+class TestLexicaseStateValidation(unittest.TestCase):
+    """Corrupt checkpoint RNG states must raise ValueError, never OverflowError."""
+
+    def setUp(self):
+        self.selector = EpsilonLexicaseSelector(make_lexicase(), fallback_seed=1)
+        self.valid = self.selector.get_state()
+
+    def test_valid_state_roundtrip_through_json_lists(self):
+        import json
+
+        state = json.loads(json.dumps(self.valid))
+        other = EpsilonLexicaseSelector(make_lexicase(), fallback_seed=2)
+        other.set_state(state)
+        self.assertEqual(other.get_state(), self.valid)
+
+    def test_invalid_states_raise_value_error(self):
+        version, internal, gauss = self.valid
+        bad_states = [
+            None,
+            [3, [1], None],
+            [2, list(internal), gauss],
+            [3, [-1] * 625, None],
+            [3, [2**100] * 625, None],
+            [3, [0] * 625, None],  # all-zero MT vector degenerates
+            [3, [0] * 624, None],
+            [3, [1.5] * 625, None],
+            [3, [True] * 625, None],
+            [3, list(internal), True],
+            [3, list(internal), "x"],
+        ]
+        for state in bad_states:
+            with self.assertRaises(ValueError, msg=repr(state)[:60]):
+                self.selector.set_state(state)
+
+    def test_corrupt_checkpoint_load_raises_value_error(self):
+        import json
+
+        config = make_config(lexicase=make_lexicase())
+        db = ProgramDatabase(config)
+        add_program(db, "a", {"e0": 0.0, "e1": 1.0})
+        with tempfile.TemporaryDirectory() as tmp:
+            db.save(tmp, iteration=1)
+            meta_path = Path(tmp) / "metadata.json"
+            original = meta_path.read_text()
+            for bad in ([3, [-1] * 625, None], [3, [0] * 625, None], [3, [2**100] * 625, None]):
+                meta = json.loads(original)
+                meta["lexicase_rng_state"] = bad
+                meta_path.write_text(json.dumps(meta))
+                with self.assertRaises(ValueError):
+                    ProgramDatabase(make_config(lexicase=make_lexicase())).load(tmp)
+            meta_path.write_text(original)
+
+
+class TestEmptyAndStaleIslandFallback(unittest.TestCase):
+    """Empty and all-stale islands share one explicit default-rules fallback."""
+
+    def make_db(self, lex=True, strategy=None):
+        config = make_config(
+            lexicase=(
+                make_lexicase(cases=(("x", "min"),), mode="fixed", epsilon=0.0) if lex else None
+            )
+        )
+        db = ProgramDatabase(config, population_strategy=strategy)
+        add_program(db, "a", {"x": 0.0}, island=0)
+        add_program(db, "b", {"x": 1.0}, island=0)
+        return db
+
+    def test_empty_island_lexicase_falls_back_without_error(self):
+        db = self.make_db()
+        db.islands[1] = set()
+        parent, _ = db.sample_from_island(1, 2)
+        self.assertIn(parent.id, db.programs)
+
+    def test_all_stale_island_lexicase_falls_back_without_error(self):
+        db = self.make_db()
+        db.islands[1] = {"ghost"}
+        parent, _ = db.sample_from_island(1, 2)
+        self.assertIn(parent.id, db.programs)
+
+    def test_hook_skipped_on_empty_island(self):
+        calls = []
+
+        def hook(snapshot, island):
+            calls.append(island)
+            return next(iter(snapshot.islands[island]))
+
+        db = self.make_db(lex=False, strategy=PopulationStrategy(select_parent=hook))
+        db.islands[1] = set()
+        parent, _ = db.sample_from_island(1, 2)
+        self.assertIn(parent.id, db.programs)
+        self.assertEqual(calls, [])
+
+    def test_hook_skipped_on_all_stale_island(self):
+        calls = []
+
+        def hook(snapshot, island):
+            calls.append(island)
+            return next(iter(snapshot.islands[island]))
+
+        db = self.make_db(lex=False, strategy=PopulationStrategy(select_parent=hook))
+        db.islands[1] = {"ghost"}
+        parent, _ = db.sample_from_island(1, 2)
+        self.assertIn(parent.id, db.programs)
+        self.assertEqual(calls, [])
+
+    def test_hook_still_used_on_valid_island(self):
+        db = self.make_db(
+            lex=False, strategy=PopulationStrategy(select_parent=lambda snapshot, island: "b")
+        )
+        parent, _ = db.sample_from_island(0, 2)
+        self.assertEqual(parent.id, "b")
+
+    def test_hook_skipped_for_empty_current_island_in_sample(self):
+        calls = []
+
+        def hook(snapshot, island):
+            calls.append(island)
+            return next(iter(snapshot.islands[island]))
+
+        db = self.make_db(lex=False, strategy=PopulationStrategy(select_parent=hook))
+        db.islands[1] = set()
+        db.current_island = 1
+        parent, _ = db.sample(2)
+        self.assertIn(parent.id, db.programs)
+        self.assertEqual(calls, [])
+
+    def test_disabled_empty_island_random_sequence_unchanged(self):
+        db1 = self.make_db(lex=False)
+        db2 = self.make_db(lex=False)
+        db1.islands[1] = set()
+        db2.islands[1] = set()
+        random.seed(123)
+        seq1 = [
+            (p.id, [i.id for i in ins])
+            for p, ins in (db1.sample_from_island(1, 2) for _ in range(15))
+        ]
+        random.seed(123)
+        seq2 = [(p.id, [i.id for i in ins]) for p, ins in (db2.sample(2) for _ in range(15))]
+        self.assertEqual(seq1, seq2)
+
+
+class TestLexicaseConfigValidationExtremes(unittest.TestCase):
+    def test_whitespace_only_metric_rejected(self):
+        for name in (" ", "\t", "  \n"):
+            with self.assertRaises(ValueError):
+                LexicaseCase(name, "min")
+
+    def test_epsilon_outside_float_range_rejected(self):
+        for eps in (10**400, -(10**400)):
+            with self.assertRaises(ValueError):
+                LexicaseSelectionConfig(
+                    cases=[LexicaseCase("x", "min")], epsilon_mode="fixed", epsilon=eps
+                )
+
+    def test_epsilon_large_int_representable_accepted(self):
+        cfg = LexicaseSelectionConfig(
+            cases=[LexicaseCase("x", "min")], epsilon_mode="fixed", epsilon=10**300
+        )
+        self.assertEqual(cfg.epsilon, 10**300)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -350,9 +350,10 @@ class LexicaseCase:
     direction: str
 
     def __post_init__(self):
-        if not isinstance(self.metric, str) or not self.metric:
+        if not isinstance(self.metric, str) or not self.metric.strip():
             raise ValueError(
-                "database.lexicase_selection.cases[].metric must be a non-empty string"
+                "database.lexicase_selection.cases[].metric must be a non-empty, "
+                "non-whitespace string"
             )
         if self.direction not in ("min", "max"):
             raise ValueError(
@@ -394,12 +395,18 @@ class LexicaseSelectionConfig:
                 f"database.lexicase_selection.epsilon_mode must be 'fixed' or 'mad', "
                 f"got {self.epsilon_mode!r}"
             )
-        if (
-            isinstance(self.epsilon, bool)
-            or not isinstance(self.epsilon, (int, float))
-            or not math.isfinite(self.epsilon)
-            or self.epsilon < 0
-        ):
+        if isinstance(self.epsilon, bool) or not isinstance(self.epsilon, (int, float)):
+            raise ValueError(
+                "database.lexicase_selection.epsilon must be a finite non-negative number"
+            )
+        try:
+            epsilon_float = float(self.epsilon)
+        except OverflowError:
+            raise ValueError(
+                "database.lexicase_selection.epsilon must be a finite non-negative number "
+                "representable as a float"
+            ) from None
+        if not math.isfinite(epsilon_float) or epsilon_float < 0:
             raise ValueError(
                 "database.lexicase_selection.epsilon must be a finite non-negative number"
             )
@@ -432,9 +439,6 @@ class DatabaseConfig:
     elite_selection_ratio: float = 0.1
     exploration_ratio: float = 0.2
     exploitation_ratio: float = 0.7
-    # Opt-in epsilon-lexicase parent selection; null keeps the default sampler
-    # and its random sequence unchanged.
-    lexicase_selection: Optional[LexicaseSelectionConfig] = None
     # Note: diversity_metric fixed to "edit_distance"
     diversity_metric: str = "edit_distance"  # Options: "edit_distance", "feature_based"
 
@@ -478,6 +482,11 @@ class DatabaseConfig:
     # falls back to the OPENAI_EMBEDDING_BASE_URL environment variable
     embedding_api_base: Optional[str] = None
     similarity_threshold: float = 0.99
+
+    # Opt-in epsilon-lexicase parent selection; null keeps the default sampler
+    # and its random sequence unchanged. Deliberately the LAST field so every
+    # existing positional DatabaseConfig(...) call keeps its original meaning.
+    lexicase_selection: Optional[LexicaseSelectionConfig] = None
 
     def validate_island_initial_programs(self) -> None:
         """Check island_initial_programs against num_islands and the island 0 rule"""

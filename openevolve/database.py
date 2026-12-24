@@ -758,18 +758,23 @@ class ProgramDatabase:
         """
         return self.programs.get(program_id)
 
-    def sample(self, num_inspirations: Optional[int] = None) -> Tuple[Program, List[Program]]:
+    def sample(
+        self, num_inspirations: Optional[int] = None, _skip_opt_in: bool = False
+    ) -> Tuple[Program, List[Program]]:
         """
         Sample a program and inspirations for the next evolution step
 
         Args:
             num_inspirations: Number of inspiration programs to sample (defaults to 5 for backward compatibility)
+            _skip_opt_in: Internal flag for the empty-island fallback so custom
+                parent selection never reaches across islands; default draws
+                are identical either way when no custom selection is active.
 
         Returns:
             Tuple of (parent_program, inspiration_programs)
         """
         # Select parent program
-        parent = self._sample_parent()
+        parent = self._sample_parent(skip_opt_in=_skip_opt_in)
 
         # Select inspirations
         if num_inspirations is None:
@@ -804,10 +809,22 @@ class ProgramDatabase:
         # Get programs from the specific island
         island_programs = list(self.islands[island_id])
 
-        if not island_programs:
-            # Island is empty, fall back to sampling from all programs
-            logger.debug(f"Island {island_id} is empty, sampling from all programs")
-            return self.sample(num_inspirations)
+        # Explicit fallback convention: when the requested island has no usable
+        # programs (empty, or every reference is stale), fall back to the
+        # default global sampling rules WITHOUT custom parent selection, so a
+        # hook or the lexicase selector never picks from a different island.
+        # With no custom selection active this is exactly the legacy path.
+        custom_active = bool(
+            (self.population_strategy and self.population_strategy.select_parent)
+            or self._lexicase_selector is not None
+        )
+        if not island_programs or (
+            custom_active and not any(pid in self.programs for pid in island_programs)
+        ):
+            logger.debug(
+                f"Island {island_id} has no valid programs, falling back to default sampling"
+            )
+            return self.sample(num_inspirations, _skip_opt_in=True)
 
         # Opt-in parent selection (strategy hook or epsilon-lexicase) replaces
         # the exploration/exploitation/random draw; default path is untouched.
@@ -1651,7 +1668,12 @@ class ProgramDatabase:
         A ``select_parent`` strategy hook takes precedence over the built-in
         epsilon-lexicase selector. The built-in path reads only the configured
         case metrics of island members and never copies the population.
+        Islands with no existing programs are skipped entirely (the hook is
+        never invoked with an empty candidate set).
         """
+        if not any(pid in self.programs for pid in self.islands[island_id]):
+            return None
+
         if self.population_strategy and self.population_strategy.select_parent:
             snapshot = self._population_snapshot()
             with _strategy_boundary():
@@ -1678,14 +1700,14 @@ class ProgramDatabase:
                 return self.programs[chosen_id]
         return None
 
-    def _sample_parent(self) -> Program:
+    def _sample_parent(self, skip_opt_in: bool = False) -> Program:
         """
         Sample a parent program from the current island for the next evolution step
 
         Returns:
             Parent program from current island
         """
-        chosen = self._opt_in_parent(self.current_island)
+        chosen = None if skip_opt_in else self._opt_in_parent(self.current_island)
         if chosen is not None:
             return chosen
 

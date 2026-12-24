@@ -36,19 +36,25 @@ _spec.loader.exec_module(_evaluator)
 
 
 def evaluate_code(code):
+    """Search metrics: training cases only. Holdout never enters the database."""
     namespace = {}
     exec(code, namespace)
     w = namespace["W"]
     train_err = _evaluator.np.abs(
         _evaluator.A_TRAIN @ _evaluator.np.asarray(w) - _evaluator.B_TRAIN
     )
-    holdout_err = _evaluator.np.abs(
-        _evaluator.A_HOLDOUT @ _evaluator.np.asarray(w) - _evaluator.B_HOLDOUT
-    )
     metrics = {f"case_{i:02d}": float(train_err[i]) for i in range(N_TRAIN)}
-    metrics.update({f"holdout_{i:02d}": float(holdout_err[i]) for i in range(_evaluator.N_HOLDOUT)})
     metrics["combined_score"] = float(1.0 / (1.0 + train_err.mean()))
     return metrics
+
+
+def holdout_of_code(code):
+    """Post-hoc independent evaluation; called only on the final best program."""
+    namespace = {}
+    exec(code, namespace)
+    w = _evaluator.np.asarray(namespace["W"])
+    err = _evaluator.np.abs(_evaluator.A_HOLDOUT @ w - _evaluator.B_HOLDOUT)
+    return float(err.mean())
 
 
 def parse_w(code):
@@ -71,6 +77,9 @@ def build_config(arm, seed, iterations):
     config = Config()
     config.max_iterations = iterations
     config.checkpoint_interval = iterations + 1
+    # The controller copies the TOP-LEVEL random_seed into database.random_seed,
+    # so it must be set explicitly or the default (42) silently wins.
+    config.random_seed = seed
     config.database.num_islands = 3
     config.database.population_size = 60
     config.database.archive_size = 15
@@ -90,12 +99,14 @@ def build_config(arm, seed, iterations):
 
 async def run_one(arm, seed, iterations):
     mut_rng = random.Random(seed)
+    submissions = []
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         initial = tmp / "initial.py"
         initial.write_text(INITIAL_CODE)
 
         def complete_iteration(worker, iteration, snapshot, parent_id, inspiration_ids):
+            submissions.append((iteration, snapshot["sampling_island"], parent_id))
             parent_w = parse_w(snapshot["programs"][parent_id]["code"])
             if mut_rng.random() < 0.3:
                 delta = [0.0] * DIM
@@ -142,11 +153,22 @@ async def run_one(arm, seed, iterations):
             )
             await controller.run(iterations=iterations)
 
-        best = controller.database.get_best_program()
+        db = controller.database
+        # Leak self-check: no holdout-derived value may exist in search metrics.
+        for program in db.programs.values():
+            assert not any("holdout" in key for key in program.metrics), program.id
+        best = db.get_best_program()
         train = sum(best.metrics[f"case_{i:02d}"] for i in range(N_TRAIN)) / N_TRAIN
         hard = sum(best.metrics[f"case_{i:02d}"] for i in range(8, 12)) / 4
-        holdout = sum(best.metrics[f"holdout_{i:02d}"] for i in range(_evaluator.N_HOLDOUT)) / 4
-        return train, hard, holdout
+        # Holdout is measured only now, after the search, on the winning code.
+        holdout = holdout_of_code(best.code)
+        return {
+            "train": train,
+            "hard": hard,
+            "holdout": holdout,
+            "best_code": best.code,
+            "parents": tuple(submissions),
+        }
 
 
 async def main():
@@ -158,8 +180,11 @@ async def main():
     print(f"{'arm':8s} {'seed':>4s} {'train_mean':>10s} {'hard_mean':>10s} {'holdout_mean':>12s}")
     for seed in args.seeds:
         for arm in ("default", "fixed", "mad"):
-            train, hard, holdout = await run_one(arm, seed, args.iterations)
-            print(f"{arm:8s} {seed:4d} {train:10.3f} {hard:10.3f} {holdout:12.3f}")
+            result = await run_one(arm, seed, args.iterations)
+            print(
+                f"{arm:8s} {seed:4d} {result['train']:10.3f} "
+                f"{result['hard']:10.3f} {result['holdout']:12.3f}"
+            )
 
 
 if __name__ == "__main__":
