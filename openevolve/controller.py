@@ -19,7 +19,7 @@ from openevolve.evaluator import Evaluator
 from openevolve.evolution_trace import EvolutionTracer
 from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.population import PopulationStrategy
-from openevolve.process_parallel import ProcessParallelController
+from openevolve.process_parallel import ProcessParallelController, meets_target_score
 from openevolve.prompt.sampler import PromptSampler
 from openevolve.selection import IslandSelector
 from openevolve.utils.code_utils import extract_code_language
@@ -480,6 +480,13 @@ class OpenEvolve:
 
         # Initialize improved parallel processing
         try:
+            if target_score is not None:
+                best = self.database.get_best_program()
+                if best is not None and meets_target_score(best.metrics, target_score):
+                    logger.info("Target score %s already reached by %s", target_score, best.id)
+                    self._save_best_program(best)
+                    return best
+
             self.parallel_controller = ProcessParallelController(
                 self.config,
                 self.evaluation_file,
