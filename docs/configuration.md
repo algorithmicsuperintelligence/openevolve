@@ -415,13 +415,22 @@ random sequence are exactly the legacy behavior.
 
 Numeric semantics: integer metric values are kept exact, and a case whose
 finite errors include any integer is compared with exact rational arithmetic
-(no float64 rounding or overflow, even for values such as `10**400`).
-Float-only cases use float arithmetic with an overflow-safe median midpoint;
-a threshold that overflows to infinity keeps all finite-error candidates.
-The selector's RNG state is saved in checkpoints and validated on load
-(version, 625 unsigned 32-bit words, non-degenerate vector); corrupt state
-raises `ValueError`, and old checkpoints without the state load fine.
-Resuming with the same configuration continues the selection sequence.
+(no float64 rounding or overflow, even for values such as `10**400`). In fixed
+mode, integer `epsilon` is kept exact: when it cannot be represented
+exactly in float64 (e.g. `2**53+3`), the threshold comparison uses rational
+arithmetic rather than a rounded float, so a worse candidate is not wrongly
+kept. MAD ignores the configured epsilon entirely during selection.
+Float-only MAD cases use float arithmetic with an overflow-safe median
+midpoint; a threshold that overflows to infinity keeps all finite-error
+candidates.
+The selector's RNG state is saved in checkpoints and validated on load:
+version must be 3, the internal vector must have 625 unsigned 32-bit integer
+words, the 624-word state vector and the trailing cursor are checked
+**separately** (an all-zero vector is rejected even when the cursor is
+non-zero, and the cursor must lie in `[0, 624]`), and `gauss_next` must be a
+finite float or null (NaN/inf are rejected). Invalid state layouts raise
+`ValueError`; old checkpoints without the state load fine. Resuming with the
+same configuration continues the selection sequence.
 Fixed epsilon is in raw metric units — prefer `mad` when metric scales differ
 widely.
 

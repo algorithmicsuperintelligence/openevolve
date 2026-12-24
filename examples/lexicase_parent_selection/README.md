@@ -7,7 +7,7 @@ reproducible replacement for the default exploration/exploitation/random
 parent sampler. Instead of ranking parents by an aggregate score, lexicase
 selection shuffles the training cases and filters candidates case by case,
 keeping programs whose error is within epsilon of the best error on each
-case. Specialists on hard cases survive even when their aggregate score is
+case. Specialists on hard cases can survive even when their aggregate score is
 mediocre.
 
 The task is a small linear fit: evolve a 6-parameter vector `W` so that
@@ -33,7 +33,7 @@ per-case epsilon) under identical initial programs, mutation mechanism, and
 evaluation budgets, and measures holdout afterwards on each arm's best
 program.
 
-The full harness behind the paired-seed tables below is committed as
+The full harness behind the paired-seed tables below is included as
 `paired_experiment.py` (same loop, bare-vector initial code, full-rewrite
 mode, per-run JSON output):
 
@@ -43,13 +43,29 @@ PYTHONHASHSEED=0 python examples/lexicase_parent_selection/paired_experiment.py 
   --out results.json
 ```
 
-Budget semantics: `--iterations` child evaluations per run (the initial seed
-evaluation is extra and not counted in `evals_to_target`); `evals_to_target`
-is the first iteration whose running-best mean training error is `<=
---target`; `hard_cases_covered` counts hard cases with best-program error
-`<= 0.5`. Both scripts set the **top-level** `random_seed` explicitly — the
-controller copies it into `database.random_seed`, and leaving it unset
-silently forces the default 42.
+Budget semantics: `--iterations` child evaluations per run. The initial seed
+program is evaluated once separately (`initial_train_mean`); it is **extra** and
+is not counted in the budget or in `evals_to_target`. `evals_to_target` is the
+1-based position, in **actual evaluation order**, of the first child whose mean
+training error is `<= --target`. It is accumulated at generation time over the
+full per-evaluation history, so a program that hit the target early and was
+later **evicted** from the capacity-limited population still counts. Failed
+child evaluations (including non-finite training results) are recorded with
+`failed=True` and never count as a hit; `hit_target` is true iff some child
+reaches the target within the budget. `hard_cases_covered` counts hard cases
+with best-program error `<= 0.5`.
+
+Final vs whole-run best are distinguished: `best_*` keys describe the **final
+database best** (`db.get_best_program()`, best among survivors); `run_best_*`
+keys describe the **whole-run best** over every evaluated child (min mean
+training error), including evicted programs. Both holdout values are computed
+post-hoc. The deprecated `survivor_first_hit_evals` and `survivor_hit_target`
+fields remain for comparison with the survivor-only calculation. The command
+above writes each run's history to `results.history.jsonl` so first hits and
+whole-run best programs can be recomputed independently of the final
+database. Both scripts set the
+**top-level** `random_seed` explicitly — the controller copies it into
+`database.random_seed`, and leaving it unset silently forces the default 42.
 
 ## Run with an LLM
 
@@ -100,12 +116,20 @@ database:
   uniformly from the island.
 - Integer metric values are compared exactly (a case containing any integer
   uses exact rational arithmetic, so large integers neither overflow nor
-  lose precision); float-only cases use an overflow-safe median midpoint.
+  lose precision); float-only cases use an overflow-safe median midpoint. An
+  **fixed integer epsilon** is likewise kept exact: when it cannot be represented
+  exactly in float64 (e.g. `2**53+3`), the threshold comparison uses rational
+  arithmetic instead of a rounded float, so a worse candidate is not wrongly
+  kept.
 - Ties pass the filter (`error <= best + epsilon`); final ties are broken
   uniformly with the selector's isolated RNG, which never touches global
-  `random` state. The RNG state is checkpointed and validated on load
-  (corrupt state raises `ValueError`), so resuming with the same lexicase
-  configuration continues the same selection sequence.
+  `random` state. The RNG state is checkpointed and validated on load: the
+  624-word state vector and the trailing cursor are checked **separately** (an
+  all-zero vector is rejected even when the cursor is non-zero; the cursor must
+  lie in `[0, 624]`), words must be unsigned 32-bit integers, and `gauss_next`
+  must be a finite float or null. Invalid state layouts raise `ValueError`, so
+  resuming with the same lexicase configuration continues the same selection
+  sequence. Old checkpoints without the state still load.
 - Fixed epsilon is in raw metric units: with very different metric scales,
   prefer `mad` or normalize your metrics.
 - Only the listed metrics are read. `combined_score`, holdout metrics, and
@@ -114,100 +138,90 @@ database:
   measured post-hoc via `evaluate_holdout`.
 - A `PopulationStrategy(select_parent=...)` hook overrides the built-in
   selector; see `docs/configuration.md`. The hook receives a full population
-  snapshot (deepcopy per call); the built-in path copies nothing.
+  snapshot (deepcopy per call); the built-in path avoids copying the population.
 - `lexicase_selection` is the last `DatabaseConfig` field, so legacy
   positional `DatabaseConfig(...)` calls keep working.
-- Reproducibility scope (three distinct levels):
-  - *Selector*: deterministic for a fixed candidate ID set and seed — it sorts
-    IDs and uses an isolated RNG, so the same inputs always give the same
-    parent.
-  - *Whole pipeline, lexicase arms*: not guaranteed bit-reproducible across
-    processes. The initial program gets a fresh `uuid4` ID
-    (`controller.py:_add_initial_program`), and that ID participates in the
-    selector's sorted-order tie-breaks; other stages also iterate over sets.
-    Observed with `PYTHONHASHSEED=0` on the 16-seed grid and an independent
-    8-seed grid: `mad` reproduced bit-identically in every repeat (16/16 and
-    8/8 rows, and 16/16 against the pre-fix harness); `fixed` reproduced 15/16
-    and 7/8 (seed 1 is uuid-sensitive). So "lexicase is reproducible" holds for
-    the selector and was observed for `mad`, but `fixed` can diverge on a
-    tie-break seed.
-  - *Default arm*: never bit-reproducible across processes in these runs (0/16
-    and 0/8 identical rows); its hit rate swung between 0.5625 and 0.75 on
-    identical configs in different processes. Single-run default-vs-lexicase
-    rankings are therefore not stable evidence.
+- For a given configuration, RNG state, candidate IDs and metrics, the
+  selector sorts IDs before sampling and gives the same result. A full run
+  can change across processes even with a fixed seed and `PYTHONHASHSEED=0`.
+  The controller assigns a fresh UUID to the initial program, which can
+  change tie ordering. Other stages also iterate over sets.
 
-## Observed results (offline paired-seed harness, leak-free)
+## Observed offline results
 
-All numbers below come from `paired_experiment.py` with the corrected seed
-wiring (top-level `random_seed = seed`), training-only search metrics, and
-post-hoc holdout. Budget: 400 child evaluations per run, target mean training
-error `<= 1.5`. `evals` is the mean `evals_to_target` over hitting runs only;
-`covered` is the mean number of hard cases (of 4) with best-program error
-`<= 0.5`; `holdout` is measured after the run on each arm's best program.
+These three recorded grids use the paired harness above. For B, substitute
+seeds 101 through 108. For C, repeat A in a separate process. Use a different
+output name each time to keep the histories. There are 24 distinct seeds
+across 40 paired comparisons, each with three arms and 400 children per arm.
+
+A hit requires mean training error at most 1.5. Only successful runs enter
+the mean first-hit evaluation count (`evals`). All runs enter the other
+means. For the final database winner, `train`, `hard` and `holdout` give
+mean absolute errors on the 12 training cases, the four hard training cases
+and the four post-hoc holdout cases respectively. Lower is better for errors.
+Higher is better for `covered`, the number of hard cases with error at most
+0.5 (out of four).
 
 Grid A — 16 seeds (1..16), one process:
 
 | arm     | hit rate | evals  | train  | hard   | covered | holdout |
 |---------|----------|--------|--------|--------|---------|---------|
-| default | 9/16     | 298.67 | 1.2947 | 1.7773 | 0.94    | 1.9456  |
-| fixed   | 13/16    | 306.69 | 1.1452 | 1.9292 | 0.75    | 1.4373  |
-| mad     | 12/16    | 293.25 | 1.2041 | 1.8275 | 0.63    | 1.6791  |
+| default | 13/16    | 290.08 | 1.1817 | 1.5467 | 1.06    | 1.9066  |
+| fixed   | 13/16    | 280.54 | 1.1069 | 1.8340 | 0.69    | 1.4087  |
+| mad     | 12/16    | 269.58 | 1.2041 | 1.8275 | 0.63    | 1.6791  |
 
-Grid B — independent 8 seeds (1..8), separate process:
-
-| arm     | hit rate | evals  | train  | hard   | covered | holdout |
-|---------|----------|--------|--------|--------|---------|---------|
-| default | 5/8      | 326.20 | 1.3845 | 1.7256 | 0.50    | 2.4646  |
-| fixed   | 6/8      | 324.83 | 1.1316 | 1.9321 | 0.63    | 1.4970  |
-| mad     | 7/8      | 288.00 | 1.1034 | 1.7172 | 0.75    | 1.6152  |
-
-Grid C — 16 seeds repeated in a third process (cross-process check):
+Grid B — disjoint 8 seeds (101..108), separate process:
 
 | arm     | hit rate | evals  | train  | hard   | covered | holdout |
 |---------|----------|--------|--------|--------|---------|---------|
-| default | 12/16    | 326.33 | 1.2859 | 1.9073 | 1.06    | 1.7389  |
-| fixed   | 13/16    | 309.23 | 1.1069 | 1.8340 | 0.69    | 1.4087  |
-| mad     | 12/16    | 293.25 | 1.2041 | 1.8275 | 0.63    | 1.6791  |
+| default | 6/8      | 339.33 | 1.2746 | 1.8072 | 0.88    | 1.9790  |
+| fixed   | 6/8      | 283.50 | 1.2345 | 2.2730 | 0.88    | 1.3044  |
+| mad     | 8/8      | 282.75 | 1.0655 | 2.0356 | 0.63    | 0.9707  |
 
-**Mixed results, no stable superiority.** In grid A, `fixed` had the best hit
-rate and best holdout, `mad` was fastest among hits (293.25) but had the
-lowest hard-case coverage, and `default` had the best hard-case coverage but
-the worst holdout. In grid B, `mad` led on hit rate and speed. Rankings flip
-between grids and between processes for the default arm. Lexicase did **not**
-improve hard-case coverage in grids A/C (default >= lexicase); it only led in
-B. This is a small linear-fit task; the paper's gains are regime-dependent
-(many heterogeneous cases, discrete synthesis), and an independent 144-
-trajectory simulation found lexicase winning on linear/double-basin tasks but
-tying on conflicting-case tasks, with parent diversity never exceeding the
-default sampler. Treat these tables as evidence of trade-offs, not a win.
+Grid C — 16 seeds (1..16) repeated in a separate process (cross-process check):
 
-**Old vs new (pre-fix harness comparison).** The pre-fix harness silently
-forced `database.random_seed = 42` for every seed (it set only the db seed,
-which the controller overwrites with the unset top-level default). Correcting
-this changed the default arm substantially: old 16-seed default hit rate
-14/16 (0.875) became 9/16 in grid A and 12/16 in grid C. The lexicase arms
-were largely unaffected because the selector uses its own isolated RNG
-(`seed + 1000`) and the mock mutator never reads prompts: `mad` rows are
-bit-identical old vs new (16/16), `fixed` identical except seeds 1 and 14
-(seed 1 is uuid-sensitive across processes; seed 14 reflects the corrected
-empty-island fallback / seed wiring). The pre-fix harness also stored holdout
-values in search metrics — a real leak for LLM-driven runs — but they were
-inert here: `combined_score` was train-based and the selector reads only
-`case_*`, so removing holdout did not itself change these mock trajectories.
+| arm     | hit rate | evals  | train  | hard   | covered | holdout |
+|---------|----------|--------|--------|--------|---------|---------|
+| default | 11/16    | 343.64 | 1.3741 | 1.6613 | 0.69    | 2.2057  |
+| fixed   | 13/16    | 280.54 | 1.1069 | 1.8340 | 0.69    | 1.4087  |
+| mad     | 12/16    | 269.58 | 1.2041 | 1.8275 | 0.63    | 1.6791  |
 
-**Corrected "8-seed subset" statement.** The earlier 8-seed table was a
-*separate run*, not a row-subset of the 16-seed run. Its default arm shared
-0/8 identical rows with the 16-seed run's first 8 (cross-process
-nondeterminism), and its default hit rate was 4/8 versus 7/8 for the 16-seed
-run's first 8 — the ordering flip came from re-running the nondeterministic
-default arm, not from sample size. The lexicase arms matched 8/8 (`fixed`,
-`mad`) between the two old runs. In the leak-free reruns the same pattern
-holds: grid B `fixed`/`mad` match grid A's first 8 (7/8 and 8/8), default 0/8.
+**No stable advantage.** In A, fixed and default tied on hits. MAD had the
+lowest mean evaluation count among successes but missed four targets and
+covered the fewest hard cases on average. In B, MAD led on hits and holdout
+error but again covered the fewest hard cases (0.625). Fixed tied default
+on coverage (0.875) and had the highest mean hard-case error (2.2730).
+The default hit count changed from 13 to 11 between A and C. These small
+synthetic samples cannot establish a general speedup or an online benefit.
 
-**Demo vs harness.** `offline_demo.py` uses the example's `initial_program.py`
-(with docstring) and default config flags; `paired_experiment.py` uses a bare
-W-vector block and `diff_based_evolution=False`. With seed 1, `fixed` demo
-train error was 0.972 in two repeat processes, while the harness gave 1.4596
-(grid A) and 0.8471 (grid C) — seed 1 is uuid-tie-break-sensitive, so demo and
-harness need not match. The full harness is committed so these runs are
-reproducible end to end.
+### Checking the measurements
+
+The old survivor-only statistic missed early hits after eviction from the
+60-program database. Compared with full histories, it reported later hits
+in 23/48 runs in A, 9/24 in B and 20/48 in C. For example, MAD seed 2 hit
+at evaluation **170** and that child was evicted. Scanning the final database
+gave **271**. The older experiments lack full histories, so these corrections
+apply only to the recorded grids above.
+
+Recomputing errors from all 48,000 child vectors confirmed first hits,
+whole-run best scores, hard coverage and post-hoc holdout errors. Final
+database best scores matched whole-run best scores in all 120 runs.
+The histories omit final membership, so equal scores alone cannot establish
+which IDs survived. The scripts are included here. Raw run files are
+generated locally and are outside the repository.
+
+### Repeating the experiment
+
+After normalizing initial UUIDs, A and C matched on 16/16 trajectories for
+each lexicase arm and 0/16 for default. Fixed seed 1 had training error
+0.8471 in **both** grids. In a separate control, changing only the initial
+UUID's first digit from `1` to `f` changed fixed seed 1 from 0.847131 to
+1.459618. For fixed seed 14, the fourth parent changed from `child_1` to
+the initial program and training error changed from 0.861836 to 0.637126.
+UUID ordering alone can explain this difference. Earlier runs lack the
+evidence needed to identify a unique cause or attribute it to seed wiring
+or island fallback.
+
+The demo uses `initial_program.py` and default evolution flags. The paired
+harness starts with a bare vector block and sets `diff_based_evolution=False`.
+Use the paired harness to repeat the protocol. Exact trajectories can vary.

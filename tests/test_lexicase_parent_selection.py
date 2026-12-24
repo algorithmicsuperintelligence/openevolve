@@ -956,6 +956,15 @@ class TestLexicaseNumericExtremes(unittest.TestCase):
         )
         return EpsilonLexicaseSelector(cfg)
 
+    def test_mad_ignores_inexact_integer_fixed_epsilon(self):
+        # Adjacent floats make the rounded MAD boundary differ from an exact one.
+        candidates = {"0": {"x": 1.0000000000000002}, "1": {"x": 1.0000000000000004}}
+        baseline = self.selector(epsilon=0)
+        alternate = self.selector(epsilon=2**53 + 3)
+        self.assertEqual(baseline.select(candidates), "1")
+        self.assertEqual(alternate.select(candidates), "1")
+        self.assertEqual(baseline.get_state(), alternate.get_state())
+
     def test_mad_median_overflow_safe(self):
         # Pre-fix: median((1e308+1.6e308)/2) overflowed to inf and seed 0 picked b.
         candidates = {"a": {"x": 1e308}, "b": {"x": 1.6e308}}
@@ -1004,6 +1013,45 @@ class TestLexicaseNumericExtremes(unittest.TestCase):
         for _ in range(20):
             self.assertIn(sel.select(candidates), ("a", "b"))
         self.assertIn(self.selector(mode="mad").select(candidates), ("a", "b"))
+
+    def test_integer_epsilon_not_rounded_to_float(self):
+        # Round-2 non-blocking: float(2**53+3) == 2**53+4 wrongly kept b.
+        # The integer threshold must stay exact so b (error 2**53+4) is filtered.
+        for eps in (2**53 + 1, 2**53 + 3):
+            sel = self.selector(mode="fixed", epsilon=eps, seed=0)
+            self.assertEqual(sel.epsilon, eps)
+            self.assertIsInstance(sel.epsilon, int)
+            candidates = {"a": {"x": 0}, "b": {"x": 2**53 + 4}}
+            for seed in range(5):
+                self.assertEqual(
+                    self.selector(mode="fixed", epsilon=eps, seed=seed).select(candidates), "a"
+                )
+
+    def test_integer_epsilon_exact_with_float_errors(self):
+        # Integer epsilon that float64 cannot represent, with float-only errors:
+        # the exact path must still apply so the threshold is not rounded up.
+        eps = 2**53 + 3
+        candidates = {"a": {"x": 0.0}, "b": {"x": float(2**53 + 4)}}
+        self.assertEqual(self.selector(mode="fixed", epsilon=eps, seed=0).select(candidates), "a")
+
+    def test_from_dict_preserves_integer_epsilon(self):
+        cfg = Config.from_dict(
+            {
+                "database": {
+                    "lexicase_selection": {
+                        "cases": [{"metric": "x", "direction": "min"}],
+                        "epsilon_mode": "fixed",
+                        "epsilon": 2**53 + 3,
+                        "seed": 0,
+                    }
+                }
+            }
+        )
+        lex = cfg.database.lexicase_selection
+        self.assertIsInstance(lex.epsilon, int)
+        self.assertEqual(lex.epsilon, 2**53 + 3)
+        sel = EpsilonLexicaseSelector(lex)
+        self.assertEqual(sel.epsilon, 2**53 + 3)
 
 
 class TestLexicaseStateValidation(unittest.TestCase):
@@ -1057,6 +1105,53 @@ class TestLexicaseStateValidation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     ProgramDatabase(make_config(lexicase=make_lexicase())).load(tmp)
             meta_path.write_text(original)
+
+    def test_all_zero_vector_with_nonzero_cursor_rejected(self):
+        # Round-2 blocker: any(internal) included the cursor, so an all-zero
+        # 624-word vector with cursor 624 was accepted and drew constant zeros.
+        for cursor in (1, 312, 624):
+            state = [3, [0] * 624 + [cursor], None]
+            with self.assertRaises(ValueError, msg=f"cursor {cursor}"):
+                self.selector.set_state(state)
+
+    def test_all_zero_vector_zero_cursor_rejected(self):
+        with self.assertRaises(ValueError):
+            self.selector.set_state([3, [0] * 624 + [0], None])
+
+    def test_cursor_out_of_range_rejected(self):
+        version, internal, gauss = self.valid
+        words = list(internal[:624])
+        for cursor in (625, 1000, 2**32 - 1):
+            with self.assertRaises(ValueError, msg=f"cursor {cursor}"):
+                self.selector.set_state([3, words + [cursor], gauss])
+
+    def test_zero_cursor_with_nonzero_vector_accepted(self):
+        version, internal, gauss = self.valid
+        words = list(internal[:624])
+        self.assertTrue(any(words))
+        state = (3, tuple(words + [0]), gauss)
+        other = EpsilonLexicaseSelector(make_lexicase(), fallback_seed=2)
+        other.set_state(state)  # must not raise
+        self.assertEqual(other.get_state()[1][624], 0)
+
+    def test_nonfinite_gauss_rejected(self):
+        version, internal, _ = self.valid
+        for gauss in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError, msg=repr(gauss)):
+                self.selector.set_state([3, list(internal), gauss])
+
+    def test_normal_restore_continues_selection_sequence(self):
+        # Compatibility baseline: a restored selector continues the SAME draws
+        # from the checkpoint, not a replay of the pre-checkpoint draws.
+        candidates = {str(i): {"e0": float(i), "e1": float(i)} for i in range(10)}
+        for _ in range(5):
+            self.selector.select(candidates)
+        state = self.selector.get_state()
+        next_original = [self.selector.select(candidates) for _ in range(8)]
+        other = EpsilonLexicaseSelector(make_lexicase(), fallback_seed=2)
+        other.set_state(state)
+        next_restored = [other.select(candidates) for _ in range(8)]
+        self.assertEqual(next_original, next_restored)
 
 
 class TestEmptyAndStaleIslandFallback(unittest.TestCase):
