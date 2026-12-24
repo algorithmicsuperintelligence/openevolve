@@ -7,7 +7,7 @@ parent-selection chain. The worker pool is replaced by a deterministic local
 stand-in: a seeded mock generator mutates the parent's 6-float W vector
 (70% Gaussian sigma=0.3 on all coordinates, 30% single-coordinate sigma=1.0),
 with an identical noise sequence per iteration across arms. Children are
-scored by executing their code on the training task. No API calls are made.
+scored from literal vectors on the training task. No API calls are made.
 
 Leak-free by construction: search metrics are training-only (case_00..11 and
 a train-based combined_score). Holdout rows are scored AFTER the run, on the
@@ -29,7 +29,7 @@ DEPRECATED because they used the survivor-only definition below):
   wrong definition that only looked at programs still present in the final
   database (capacity-limited), thus missing early hits that were later evicted.
   Retained solely to reconcile against the deprecated round-2 tables.
-- Failed child evaluations (code that does not execute / produce W) are
+- Failed child evaluations (invalid vectors or non-finite scores) are
   recorded with ``failed=True`` and never count as a hit.
 - Final vs whole-run best are distinguished: ``best_*`` keys describe the
   FINAL database best (``db.get_best_program()``, best among survivors);
@@ -57,6 +57,7 @@ Usage:
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import math
 import random
@@ -72,6 +73,13 @@ from openevolve.config import Config, LexicaseCase, LexicaseSelectionConfig
 from openevolve.controller import OpenEvolve
 from openevolve.database import Program
 from openevolve.process_parallel import SerializableResult
+
+_spec = importlib.util.spec_from_file_location(
+    "lexicase_example_evaluator", Path(__file__).resolve().with_name("evaluator.py")
+)
+_evaluator = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_evaluator)
+parse_w = _evaluator.parse_w
 
 DIM = 6
 N_TRAIN = 12
@@ -107,11 +115,6 @@ def holdout_mean(w):
     return float(np.abs(A_HOLDOUT @ w - B_HOLDOUT).mean())
 
 
-def parse_w(code):
-    line = [l for l in code.splitlines() if l.strip().startswith("W =")][0]
-    return json.loads(line.split("=", 1)[1].strip())
-
-
 def render_w(w):
     return (
         "# EVOLVE-BLOCK-START\nW = "
@@ -124,13 +127,9 @@ INITIAL_CODE = render_w([0.0] * DIM)
 
 
 def evaluate_code(code):
-    """Training-only metrics; a child that fails to execute scores as failure."""
+    """Training-only metrics; invalid candidate data scores as failure."""
     try:
-        ns = {}
-        exec(code, ns)
-        w = ns["W"]
-        if not isinstance(w, (list, tuple)) or len(w) != DIM:
-            raise ValueError("W must be a 6-element vector")
+        w = parse_w(code)
         with np.errstate(over="raise", invalid="raise"):
             metrics = train_metrics(w)
         if not all(np.isfinite(value) for value in metrics.values()):

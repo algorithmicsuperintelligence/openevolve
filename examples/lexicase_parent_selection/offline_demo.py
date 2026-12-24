@@ -3,7 +3,7 @@
 Runs the real OpenEvolve controller loop (island scheduling, parent sampling,
 MAP-Elites admission, migration, best tracking). The worker pool is replaced
 by a deterministic local stand-in: a seeded mock generator mutates the
-parent's W vector, and children are scored by executing their code with this
+parent's W vector, and children are scored from literal vectors with this
 example's evaluator. No LLM or network calls are made.
 
 Usage:
@@ -33,33 +33,17 @@ N_TRAIN = 12
 _spec = importlib.util.spec_from_file_location("lexicase_example_evaluator", HERE / "evaluator.py")
 _evaluator = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_evaluator)
+parse_w = _evaluator.parse_w
 
 
 def evaluate_code(code):
     """Search metrics: training cases only. Holdout never enters the database."""
-    namespace = {}
-    exec(code, namespace)
-    w = namespace["W"]
-    train_err = _evaluator.np.abs(
-        _evaluator.A_TRAIN @ _evaluator.np.asarray(w) - _evaluator.B_TRAIN
-    )
-    metrics = {f"case_{i:02d}": float(train_err[i]) for i in range(N_TRAIN)}
-    metrics["combined_score"] = float(1.0 / (1.0 + train_err.mean()))
-    return metrics
+    return _evaluator.train_metrics(parse_w(code))
 
 
 def holdout_of_code(code):
     """Post-hoc independent evaluation; called only on the final best program."""
-    namespace = {}
-    exec(code, namespace)
-    w = _evaluator.np.asarray(namespace["W"])
-    err = _evaluator.np.abs(_evaluator.A_HOLDOUT @ w - _evaluator.B_HOLDOUT)
-    return float(err.mean())
-
-
-def parse_w(code):
-    line = [l for l in code.splitlines() if l.strip().startswith("W =")][0]
-    return json.loads(line.split("=", 1)[1].strip())
+    return float(_evaluator.holdout_errors(parse_w(code)).mean())
 
 
 def render_w(w):

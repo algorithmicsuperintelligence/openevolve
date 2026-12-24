@@ -19,6 +19,12 @@ run on the winning program (`evaluate_holdout`). They never enter search
 metrics, prompts, parent selection, inspirations, archive ordering, or
 stopping conditions.
 
+Candidates contain a single `W` assignment to a list or tuple of six finite
+numeric literals. Signs, scientific notation, comments, and an optional
+leading docstring are allowed. The example reads at most 4,000 characters
+of candidate code and rejects longer inputs, extra statements and computed
+expressions. It never executes candidate code.
+
 ## Run offline (no API key)
 
 ```bash

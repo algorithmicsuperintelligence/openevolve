@@ -124,7 +124,7 @@ class TestEvaluateCodeFailureHandling(unittest.TestCase):
     def test_nonfinite_training_result_is_failure(self):
         for value in ("float('nan')", "float('inf')", "1e308"):
             with self.subTest(value=value):
-                metrics, failed = self.pe.evaluate_code(f"W = [{value}] * 6")
+                metrics, failed = self.pe.evaluate_code("W = [" + ", ".join([value] * 6) + "]")
                 self.assertTrue(failed)
                 self.assertEqual(metrics["combined_score"], 0.0)
 

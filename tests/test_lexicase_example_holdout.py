@@ -15,7 +15,7 @@ from pathlib import Path
 
 os.environ.setdefault("OPENAI_API_KEY", "test-key-for-unit-tests")
 
-from openevolve.config import Config, LLMModelConfig, LexicaseCase
+from openevolve.config import Config, LexicaseCase, LLMModelConfig
 from openevolve.database import Program, ProgramDatabase
 from openevolve.process_parallel import ProcessParallelController
 
@@ -45,7 +45,6 @@ class _FakePromptModel:
         import multiprocessing as mp
 
         import openevolve.process_parallel as pp
-
         from openevolve.config import LexicaseSelectionConfig
 
         lex = pp._worker_config.database.lexicase_selection
@@ -65,6 +64,80 @@ class TestExampleEvaluatorHoldoutContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.evaluator = load_example_module("evaluator")
+
+    def test_literal_vectors_across_example_entry_points(self):
+        demo = load_example_module("offline_demo")
+        paired = load_example_module("paired_experiment")
+        zero = [0.0] * 6
+        optimum = [1, -2, 0.5, 3, -1, 2]
+        cases = [
+            (demo.INITIAL_CODE, zero),
+            (paired.render_w(optimum), optimum),
+            (demo.render_w(optimum), optimum),
+            ("# header\nW=[+1, -2., .5,\n 3e0, -1E+0, 2,] # trailing", optimum),
+            ("W = (1, -2, 0.5, 3, -1, 2)", optimum),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "candidate.py"
+            for code, expected in cases:
+                with self.subTest(code=code):
+                    path.write_text(code)
+                    self.assertEqual(self.evaluator._load_w(path).tolist(), expected)
+                    train = self.evaluator.evaluate(path)
+                    self.assertEqual(train, demo.evaluate_code(code))
+                    self.assertEqual(paired.evaluate_code(code), (train, False))
+                    self.assertEqual(train, paired.train_metrics(expected))
+                    self.assertEqual(demo.holdout_of_code(code), paired.holdout_mean(expected))
+
+    def test_rejects_invalid_data_without_executing_candidates(self):
+        demo = load_example_module("offline_demo")
+        paired = load_example_module("paired_experiment")
+        valid = "W = [1, 2, 3, 4, 5, 6]"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "candidate.py"
+            marker = Path(tmp) / "unexpected"
+            action = f"open({str(marker)!r}, 'w').close()"
+            invalid = [
+                action + "\n" + valid,
+                valid + "\n" + action,
+                valid.replace("6", f"({action} or 6)"),
+                valid + "\n" + valid,
+                "other = " + valid,
+                valid.replace("W", "other"),
+                "W = [1] * 6",
+                "W = [i for i in range(6)]",
+                "W = [1, 2, 3, 4, 5]",
+                "W = [1, 2, 3, 4, 5, 6, 7]",
+                valid + "#" * self.evaluator.MAX_CODE_LENGTH,
+            ]
+            for item in ("True", "'6'", "[6]", "6j", "1e999", "--6", "3+3", "9" * 400):
+                invalid.append(valid.replace("6", item))
+            for code in invalid:
+                with self.subTest(code=code[:100]):
+                    path.write_text(code)
+                    train = self.evaluator.evaluate(path)
+                    self.assertEqual(train["combined_score"], 0.0)
+                    self.assertEqual(paired.evaluate_code(code), (train, True))
+                    self.assertEqual(
+                        self.evaluator.evaluate_holdout(path),
+                        {f"holdout_{i:02d}": 1e6 for i in range(4)},
+                    )
+                    for read in (demo.evaluate_code, demo.holdout_of_code, paired.parse_w):
+                        with self.assertRaises((ValueError, OverflowError)):
+                            read(code)
+                    self.assertFalse(marker.exists())
+
+    def test_overflowing_predictions_use_failure_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "candidate.py"
+            path.write_text("W = [1e308, 1e308, 1e308, 1e308, 1e308, 1e308]")
+            train = self.evaluator.evaluate(path)
+            self.assertEqual(train.pop("combined_score"), 0.0)
+            self.assertEqual(train, {f"case_{i:02d}": 1e6 for i in range(12)})
+            self.assertEqual(
+                self.evaluator.evaluate_holdout(path),
+                {f"holdout_{i:02d}": 1e6 for i in range(4)},
+            )
 
     def test_evaluate_returns_train_metrics_only(self):
         with tempfile.TemporaryDirectory() as tmp:
