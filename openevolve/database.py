@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 
 from openevolve.config import DatabaseConfig
+from openevolve.lexicase import EpsilonLexicaseSelector
 from openevolve.population import (
     ArchiveDecision,
     MigrationMove,
@@ -345,6 +346,14 @@ class ProgramDatabase:
     ):
         self.config = config
         self.population_strategy = population_strategy
+
+        # Opt-in epsilon-lexicase parent selection with an isolated RNG.
+        # Built before load() so a checkpoint can restore its RNG state.
+        self._lexicase_selector: Optional[EpsilonLexicaseSelector] = (
+            EpsilonLexicaseSelector(config.lexicase_selection, config.random_seed)
+            if getattr(config, "lexicase_selection", None) is not None
+            else None
+        )
 
         # Bound before anything else in __init__: load() below reaches
         # log_island_status() -> get_island_stats() -> _calculate_island_diversity()
@@ -800,22 +809,29 @@ class ProgramDatabase:
             logger.debug(f"Island {island_id} is empty, sampling from all programs")
             return self.sample(num_inspirations)
 
-        # Use exploration_ratio and exploitation_ratio to decide sampling strategy
-        # This matches the logic in _sample_parent() for consistent behavior
-        rand_val = random.random()
-
-        if rand_val < self.config.exploration_ratio:
-            # EXPLORATION: Sample randomly from island (diverse sampling)
-            parent = self._sample_from_island_random(island_id)
-            sampling_mode = "exploration"
-        elif rand_val < self.config.exploration_ratio + self.config.exploitation_ratio:
-            # EXPLOITATION: Sample from archive (elite programs)
-            parent = self._sample_from_archive_for_island(island_id)
-            sampling_mode = "exploitation"
+        # Opt-in parent selection (strategy hook or epsilon-lexicase) replaces
+        # the exploration/exploitation/random draw; default path is untouched.
+        parent = self._opt_in_parent(island_id)
+        if parent is not None:
+            sampling_mode = "custom"
+            rand_val = None
         else:
-            # WEIGHTED: Use fitness-weighted sampling (remaining probability)
-            parent = self._sample_from_island_weighted(island_id)
-            sampling_mode = "weighted"
+            # Use exploration_ratio and exploitation_ratio to decide sampling strategy
+            # This matches the logic in _sample_parent() for consistent behavior
+            rand_val = random.random()
+
+            if rand_val < self.config.exploration_ratio:
+                # EXPLORATION: Sample randomly from island (diverse sampling)
+                parent = self._sample_from_island_random(island_id)
+                sampling_mode = "exploration"
+            elif rand_val < self.config.exploration_ratio + self.config.exploitation_ratio:
+                # EXPLOITATION: Sample from archive (elite programs)
+                parent = self._sample_from_archive_for_island(island_id)
+                sampling_mode = "exploitation"
+            else:
+                # WEIGHTED: Use fitness-weighted sampling (remaining probability)
+                parent = self._sample_from_island_weighted(island_id)
+                sampling_mode = "weighted"
 
         # Select inspirations using the same elite/diversity-aware strategy as sample().
         # Pass the requested island explicitly so parallel workers remain isolated even
@@ -827,7 +843,8 @@ class ProgramDatabase:
 
         logger.debug(
             f"Sampled parent {parent.id} and {len(inspirations)} inspirations from island {island_id} "
-            f"(mode: {sampling_mode}, rand_val: {rand_val:.3f})"
+            f"(mode: {sampling_mode}"
+            + (f", rand_val: {rand_val:.3f})" if rand_val is not None else ")")
         )
         return parent, inspirations
 
@@ -1001,6 +1018,8 @@ class ProgramDatabase:
             "last_migration_generation": self.last_migration_generation,
             "feature_stats": self._serialize_feature_stats(),
         }
+        if self._lexicase_selector is not None:
+            metadata["lexicase_rng_state"] = self._lexicase_selector.get_state()
 
         with open(os.path.join(save_path, "metadata.json"), "w") as f:
             f.write(json.dumps(metadata))
@@ -1069,6 +1088,15 @@ class ProgramDatabase:
 
             # Load feature_stats for MAP-Elites grid stability
             self.feature_stats = self._deserialize_feature_stats(metadata.get("feature_stats", {}))
+
+            # Continue the lexicase selection sequence from the checkpoint.
+            # Checkpoints saved before this feature (or with lexicase disabled)
+            # carry no state; the selector then starts from its configured seed.
+            if self._lexicase_selector is not None and "lexicase_rng_state" in metadata:
+                try:
+                    self._lexicase_selector.set_state(metadata["lexicase_rng_state"])
+                except (TypeError, ValueError, IndexError) as e:
+                    raise ValueError(f"Invalid checkpoint lexicase_rng_state: {e}") from e
 
             logger.info(f"Loaded database metadata with last_iteration={self.last_iteration}")
             if self.feature_stats:
@@ -1617,6 +1645,39 @@ class ProgramDatabase:
                     f"Island {island_idx}: New best program {program.id} replaces {old_id}"
                 )
 
+    def _opt_in_parent(self, island_id: int) -> Optional[Program]:
+        """Custom parent selection for one island; None keeps the default sampler.
+
+        A ``select_parent`` strategy hook takes precedence over the built-in
+        epsilon-lexicase selector. The built-in path reads only the configured
+        case metrics of island members and never copies the population.
+        """
+        if self.population_strategy and self.population_strategy.select_parent:
+            snapshot = self._population_snapshot()
+            with _strategy_boundary():
+                chosen = self.population_strategy.select_parent(snapshot, island_id)
+                if (
+                    not isinstance(chosen, str)
+                    or chosen not in self.programs
+                    or chosen not in self.islands[island_id]
+                ):
+                    raise ValueError(
+                        "population_strategy.select_parent must return an existing "
+                        f"program ID from island {island_id}"
+                    )
+            return self.programs[chosen]
+
+        if self._lexicase_selector is not None:
+            candidates = {
+                pid: self.programs[pid].metrics
+                for pid in self.islands[island_id]
+                if pid in self.programs
+            }
+            chosen_id = self._lexicase_selector.select(candidates)
+            if chosen_id is not None:
+                return self.programs[chosen_id]
+        return None
+
     def _sample_parent(self) -> Program:
         """
         Sample a parent program from the current island for the next evolution step
@@ -1624,6 +1685,10 @@ class ProgramDatabase:
         Returns:
             Parent program from current island
         """
+        chosen = self._opt_in_parent(self.current_island)
+        if chosen is not None:
+            return chosen
+
         # Use exploration_ratio and exploitation_ratio to decide sampling strategy
         rand_val = random.random()
 

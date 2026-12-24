@@ -330,7 +330,8 @@ if __name__ == "__main__":  # required: spawned workers import this module
 Other optional hooks are `admit(state, candidate, island) -> bool`,
 `archive(state, candidate) -> ArchiveDecision`,
 `evict(state, count, protected_ids) -> sequence of program IDs`,
-`migration_due(state) -> bool`, and `migrate(state) -> sequence of MigrationMove`.
+`migration_due(state) -> bool`, `migrate(state) -> sequence of MigrationMove`,
+and `select_parent(state, island) -> program ID`.
 `state` is a detached `PopulationSnapshot` of programs, island memberships, cell owners,
 the archive, population limits, and migration generations. Unspecified hooks retain
 the existing rules. `ProgramDatabase` validates decisions and applies all changes;
@@ -363,6 +364,58 @@ Pass the strategy to `run_evolution` as above. The hook runs in the controller
 and returns up to `limit` distinct IDs from the requested island, excluding
 the parent. It can return an empty list. The worker still omits programs
 already shown in the top or diverse sections. A zero limit skips the hook.
+
+### Epsilon-lexicase parent selection
+
+Parent selection can use epsilon-lexicase selection (La Cava et al.,
+[arXiv:1905.13266](https://arxiv.org/abs/1905.13266)) instead of the default
+exploration/exploitation/random sampler. Cases are shuffled with an isolated
+RNG and candidates are filtered case by case: a candidate passes when its
+error is within epsilon of the best error among the survivors, so
+specialists on hard cases can become parents even with a mediocre aggregate
+score. Enable it in YAML by listing the training-case metrics explicitly:
+
+```yaml
+database:
+  lexicase_selection:
+    cases:
+      - {metric: case_0_error, direction: min}
+      - {metric: case_1_error, direction: min}
+      - {metric: throughput, direction: max}
+    epsilon_mode: mad   # "mad" (automatic) or "fixed"
+    epsilon: 0.05       # used only with epsilon_mode: fixed
+    seed: 42            # optional; falls back to database.random_seed
+```
+
+`direction` is required (`min` or `max`; max metrics are sign-flipped into
+errors). `epsilon_mode: mad` recomputes epsilon per case as the median
+absolute deviation of the surviving candidates' finite errors (the paper's
+dynamic automatic-epsilon variant); `fixed` applies one epsilon in raw
+metric units. Only the listed metrics are ever read — `combined_score`,
+holdout metrics, and feature dimensions never enter selection implicitly.
+Without the `lexicase_selection` block, the default sampler and its random
+sequence are unchanged.
+
+Selection runs in the controller process before each iteration is submitted
+(both `sample()` and the parallel `sample_from_island()` path), only among
+programs of the requested island. Missing, boolean, non-numeric, NaN, or
+infinite values count as worst and are filtered out on informative cases; a
+case with no finite values among survivors is skipped; when no case can
+discriminate, the parent is drawn uniformly from the island. Ties pass the
+filter and are broken uniformly with the isolated RNG. Empty islands fall
+back to the default path. The selector's RNG state is saved in checkpoints,
+so resuming with the same configuration continues the selection sequence.
+Fixed epsilon is in raw metric units — prefer `mad` when metric scales differ
+widely.
+
+For custom logic, `PopulationStrategy(select_parent=...)` overrides the
+built-in selector. The hook receives the detached `PopulationSnapshot` and
+the requested island index and must return one existing program ID from that
+island; invalid returns raise `ValueError`. Like `select_inspirations`, it
+runs against a full population snapshot, so prefer the config-driven
+selector (which reads only the listed case metrics) for large populations.
+See `examples/lexicase_parent_selection/` for a runnable example, including
+an offline demo that needs no API key.
 
 ## Artifacts
 
