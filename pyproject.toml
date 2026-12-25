@@ -61,7 +61,7 @@ source = ["openevolve"]
 
 [tool.coverage.report]
 # CI fails below this line coverage (unit tests only). Raise it as coverage improves.
-fail_under = 85
+fail_under = 90
 show_missing = false
 skip_covered = true
 
