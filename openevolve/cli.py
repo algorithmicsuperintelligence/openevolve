@@ -129,7 +129,12 @@ async def main_async() -> int:
         return 1
 
     # Load base config from file or defaults
-    config = load_config(args.config)
+    try:
+        config = load_config(args.config)
+    except Exception as e:
+        # Malformed YAML or invalid values: report like any other bad input
+        print(f"Error: Could not load configuration '{args.config}': {e}")
+        return 1
 
     # Apply evaluator args CLI override (kwargs forwarded to evaluate(), issue #474)
     if args.evaluator_args is not None:
