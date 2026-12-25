@@ -211,8 +211,10 @@ class TestOutputDirAndCleanup(ApiTestCase):
         out = self.root / "user_out"
         (out).mkdir()
         (out / "keep.txt").write_text("x")
-        self.run_api(output_dir=str(out), cleanup=True)
+        result = self.run_api(output_dir=str(out), cleanup=True)
         self.assertTrue((out / "keep.txt").exists())
+        # The folder is still on disk, so the result must point at it
+        self.assertEqual(result.output_dir, str(out))
 
     def test_user_files_are_never_deleted(self):
         self.run_api(cleanup=True)

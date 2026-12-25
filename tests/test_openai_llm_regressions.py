@@ -169,8 +169,27 @@ class TestRequestParameters(unittest.TestCase):
                 _run(llm.generate("hi"))
                 self.assertIn("max_completion_tokens", _sent_params(llm))
 
+    def test_provider_prefixed_reasoning_models_detected(self):
+        # OpenRouter and LiteLLM style IDs carry a provider prefix
+        for model in ("openai/o3-mini", "openai/gpt-5", "azure/o4-mini", "openai/gpt-oss-120b"):
+            with self.subTest(model=model):
+                llm = _make_llm(name=model, api_base="https://openrouter.ai/api/v1")
+                llm.client.chat.completions.create = AsyncMock(return_value=_response())
+                _run(llm.generate("hi"))
+                params = _sent_params(llm)
+                self.assertEqual(params["max_completion_tokens"], 256)
+                for rejected in ("temperature", "top_p", "max_tokens"):
+                    self.assertNotIn(rejected, params)
+
     def test_non_reasoning_lookalikes_keep_sampling_parameters(self):
-        for model in ("gpt-4o", "gpt-4.1-mini", "llama-3-o1-distill", "gemini-2.5-pro"):
+        for model in (
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "llama-3-o1-distill",
+            "gemini-2.5-pro",
+            "openai/gpt-4o",
+            "meta-llama/llama-3-o1-distill",
+        ):
             with self.subTest(model=model):
                 llm = _make_llm(name=model)
                 llm.client.chat.completions.create = AsyncMock(return_value=_response())
@@ -212,6 +231,15 @@ class TestRequestParameters(unittest.TestCase):
                         self.assertEqual(params[key], expected[key])
                     else:
                         self.assertNotIn(key, params)
+
+    def test_sdk_retries_disabled_so_attempts_are_not_multiplied(self):
+        # generate_with_context owns retries; SDK retries underneath would turn
+        # retries=3 into up to 16 HTTP calls and skip retry_delay
+        for retries in (0, 3, None):
+            with self.subTest(retries=retries):
+                with patch("openai.AsyncOpenAI") as client_cls:
+                    OpenAILLM(_cfg(retries=retries))
+                self.assertEqual(client_cls.call_args.kwargs["max_retries"], 0)
 
     def test_invalid_api_type_rejected(self):
         with self.assertRaisesRegex(ValueError, "api_type"):
