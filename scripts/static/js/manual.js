@@ -43,14 +43,25 @@ async function fetchJSON(url) {
   return r.json();
 }
 
+// Task fields come from files in the run directory: show them as text.
+function escapeHtml(str) {
+  if (str === undefined || str === null) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function taskCardHtml(t) {
-  const short = t.id.slice(0, 8);
+  const short = String(t.id).slice(0, 8);
   return `
-    <div class="task-card" data-id="${t.id}">
+    <div class="task-card" data-id="${escapeHtml(t.id)}">
       <div class="task-meta">
-        <div class="task-model">${t.model || "model: n/a"}</div>
-        <div class="task-id">#${short}</div>
-        <div class="task-created">${t.created_at || ""}</div>
+        <div class="task-model">${escapeHtml(t.model || "model: n/a")}</div>
+        <div class="task-id">#${escapeHtml(short)}</div>
+        <div class="task-created">${escapeHtml(t.created_at || "")}</div>
       </div>
       <div><button class="primary provide-btn">Provide answer</button></div>
     </div>
@@ -111,7 +122,7 @@ function disposeEditors() {
 
 /* ---------------- Modal open/close ---------------- */
 async function openTask(taskId) {
-  const data = await fetchJSON(`${API_BASE}/tasks/${taskId}`);
+  const data = await fetchJSON(`${API_BASE}/tasks/${encodeURIComponent(taskId)}`);
   currentTaskId = data.id;
   currentPromptText = data.display_prompt || "";
 
@@ -156,7 +167,7 @@ completeBtn.addEventListener("click", async () => {
   const form = new FormData();
   form.append("answer", answer);
 
-  const r = await fetch(`${API_BASE}/tasks/${currentTaskId}/answer`, {
+  const r = await fetch(`${API_BASE}/tasks/${encodeURIComponent(currentTaskId)}/answer`, {
     method: "POST",
     body: form,
   });

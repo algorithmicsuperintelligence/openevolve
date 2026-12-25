@@ -1,3 +1,4 @@
+import { escapeHtml } from './escape.js';
 // main.js for OpenEvolve Evolution Visualizer
 
 import { sidebarSticky, showSidebarContent } from './sidebar.js';
@@ -5,7 +6,7 @@ import { updateListSidebarLayout, renderNodeList } from './list.js';
 import { renderGraph, g, getNodeRadius, animateGraphNodeAttributes } from './graph.js';
 
 export let allNodeData = [];
-let metricMinMax = {};
+let metricMinMax = Object.create(null);
 
 let archiveProgramIds = [];
 
@@ -15,11 +16,13 @@ let lastDataStr = null;
 let selectedProgramId = null;
 
 function computeMetricMinMax(nodes) {
-    metricMinMax = {};
+    metricMinMax = Object.create(null);
     if (!nodes) return;
     nodes.forEach(n => {
         if (n.metrics && typeof n.metrics === 'object') {
             for (const [k, v] of Object.entries(n.metrics)) {
+                // Metric names come from the run; never write them onto a prototype
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
                 if (typeof v === 'number' && isFinite(v)) {
                     if (!(k in metricMinMax)) {
                         metricMinMax[k] = {min: v, max: v};
@@ -49,7 +52,7 @@ function formatMetrics(metrics) {
             max = metricMinMax[k].max;
         }
         let valStr = (typeof v === 'number' && isFinite(v)) ? v.toFixed(4) : v;
-        return `<tr><td style='padding-right:0.7em;'><b>${k}</b></td><td style='padding-right:0.7em;'>${valStr}</td><td style='min-width:90px;'>${typeof v === 'number' ? renderMetricBar(v, min, max) : ''}</td></tr>`;
+        return `<tr><td style='padding-right:0.7em;'><b>${escapeHtml(k)}</b></td><td style='padding-right:0.7em;'>${escapeHtml(valStr)}</td><td style='min-width:90px;'>${typeof v === 'number' ? renderMetricBar(v, min, max) : ''}</td></tr>`;
     }).join('');
     return `<table class='metrics-table'><tbody>${rows}</tbody></table>`;
 }

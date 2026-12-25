@@ -1,3 +1,4 @@
+import { escapeHtml } from './escape.js';
 import { allNodeData, archiveProgramIds, formatMetrics, renderMetricBar, getHighlightNodes, selectedProgramId, setSelectedProgramId } from './main.js';
 import { scrollAndSelectNodeById } from './graph.js';
 
@@ -359,10 +360,6 @@ export function showSidebarContent(d, fromHover = false) {
                 htmlLines.join('') + '</div>';
         }
 
-        // small helper to escape HTML
-        function escapeHtml(s) {
-            return (s+'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-        }
 
         function renderSidebarTabContent(tabName, d, children) {
             if (tabName === 'Code') {
@@ -400,7 +397,7 @@ export function showSidebarContent(d, fromHover = false) {
                  let selectHtml = '';
                  if (promptOptions.length > 1) {
                      selectHtml = `<select id="sidebar-prompt-select" style="margin-bottom:0.7em;max-width:100%;font-size:1em;">
-                         ${promptOptions.map(opt => `<option value="${opt}"${opt===lastPromptKey?' selected':''}>${opt}</option>`).join('')}
+                         ${promptOptions.map(opt => `<option value="${escapeHtml(opt)}"${opt===lastPromptKey?' selected':''}>${escapeHtml(opt)}</option>`).join('')}
                      </select>`;
                  }
                  // Show only the selected prompt
@@ -418,7 +415,7 @@ export function showSidebarContent(d, fromHover = false) {
                      }
                  }
 
-                 let promptHtml = `<pre class="sidebar-pre">${promptVal ?? ''}</pre>`;
+                 let promptHtml = `<pre class="sidebar-pre">${escapeHtml(promptVal ?? '')}</pre>`;
                  return selectHtml + promptHtml;
              }
              if (tabName === 'Children') {
@@ -433,14 +430,14 @@ export function showSidebarContent(d, fromHover = false) {
                      children.map(child => {
                          let val = (child.metrics && typeof child.metrics[metric] === 'number') ? child.metrics[metric].toFixed(4) : '(no value)';
                          let bar = (child.metrics && typeof child.metrics[metric] === 'number') ? renderMetricBar(child.metrics[metric], min, max) : '';
-                         return `<li style='margin-bottom:0.3em;'><a href="#" class="child-link" data-child="${child.id}">${child.id}</a><br /><br /> <span style='margin-left:0.5em;'>${val}</span> ${bar}</li>`;
+                         return `<li style='margin-bottom:0.3em;'><a href="#" class="child-link" data-child="${escapeHtml(child.id)}">${escapeHtml(child.id)}</a><br /><br /> <span style='margin-left:0.5em;'>${val}</span> ${bar}</li>`;
                      }).join('') +
                      `</ul></div>`;
              }
              if (tabName === 'Clones') {
                  return `<div><ul style='margin:0.5em 0 0 1em;padding:0;'>` +
                      clones.map(clone =>
-                         `<li style='margin-bottom:0.3em;'><a href="#" class="clone-link" data-clone="${clone.id}">${clone.id}</a></li>`
+                         `<li style='margin-bottom:0.3em;'><a href="#" class="clone-link" data-clone="${escapeHtml(clone.id)}">${escapeHtml(clone.id)}</a></li>`
                      ).join('') +
                      `</ul></div>`;
              }
@@ -471,10 +468,10 @@ export function showSidebarContent(d, fromHover = false) {
             ${locatorBtn}
             ${closeBtn}
             ${openLink}
-            <b>Program ID:</b> ${d.id}<br>
-            <b>Island:</b> ${d.island}<br>
-            <b>Generation:</b> ${d.generation}<br>
-            <b>Parent ID:</b> <a href="#" class="parent-link" data-parent="${d.parent_id || ''}">${d.parent_id || 'None'}</a>${parentIslandHtml}<br><br>
+            <b>Program ID:</b> ${escapeHtml(d.id)}<br>
+            <b>Island:</b> ${escapeHtml(d.island)}<br>
+            <b>Generation:</b> ${escapeHtml(d.generation)}<br>
+            <b>Parent ID:</b> <a href="#" class="parent-link" data-parent="${escapeHtml(d.parent_id || '')}">${escapeHtml(d.parent_id || 'None')}</a>${parentIslandHtml}<br><br>
             <b>Metrics:</b><br>${formatMetrics(d.metrics)}<br><br>
             ${tabHtml}${tabContentHtml}
         </div>`;
@@ -667,14 +664,4 @@ export function setSidebarSticky(val) {
     try {
         sidebar.style.pointerEvents = val ? 'auto' : 'none';
     } catch (e) {}
-}
-// Helper to escape HTML so code can be shown verbatim inside <pre>
-function escapeHtml(str) {
-    if (str === undefined || str === null) return '';
-    return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
 }

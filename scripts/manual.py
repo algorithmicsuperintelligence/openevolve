@@ -14,6 +14,7 @@ where run_root corresponds to the OpenEvolve run output directory (typically "op
 """
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -21,6 +22,14 @@ from typing import Callable, Dict, List, Optional
 from flask import Blueprint, jsonify, render_template, request
 
 QUEUE_DIRNAME = "manual_tasks_queue"
+
+# Task ids name files in the queue directory; anything else (``..``, a
+# Windows ``\`` separator, a leading dot) could reach a file outside it.
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def _valid_task_id(task_id: str) -> bool:
+    return bool(_TASK_ID_RE.fullmatch(task_id))
 
 
 def _resolve_run_root(path_str: str) -> Path:
@@ -87,7 +96,9 @@ def _list_tasks(qdir: Path) -> List[TaskItem]:
         except Exception:
             pass
 
-        tasks.append(TaskItem(id=task_id, created_at=created_at, model=model, has_answer=has_answer))
+        tasks.append(
+            TaskItem(id=task_id, created_at=created_at, model=model, has_answer=has_answer)
+        )
 
     # Show only pending
     tasks = [t for t in tasks if not t.has_answer]
@@ -95,6 +106,8 @@ def _list_tasks(qdir: Path) -> List[TaskItem]:
 
 
 def _read_task(qdir: Path, task_id: str) -> Optional[Dict]:
+    if not _TASK_ID_RE.fullmatch(task_id):
+        return None
     p = qdir / f"{task_id}.json"
     if not p.exists():
         return None
@@ -114,6 +127,8 @@ def _normalize_newlines(text: str) -> str:
 
 
 def _write_answer(qdir: Path, task_id: str, answer_text: str) -> None:
+    if not _TASK_ID_RE.fullmatch(task_id):
+        raise ValueError(f"invalid task id: {task_id!r}")
     qdir.mkdir(parents=True, exist_ok=True)
     out = qdir / f"{task_id}.answer.json"
     tmp = qdir / f".{task_id}.answer.json.tmp"
@@ -149,12 +164,14 @@ def create_manual_blueprint(get_visualizer_path: Callable[[], str]) -> Blueprint
         if data is None:
             return ("Task not found", 404)
 
-        return jsonify({
-            "id": data.get("id"),
-            "created_at": data.get("created_at"),
-            "model": data.get("model"),
-            "display_prompt": data.get("display_prompt", ""),
-        })
+        return jsonify(
+            {
+                "id": data.get("id"),
+                "created_at": data.get("created_at"),
+                "model": data.get("model"),
+                "display_prompt": data.get("display_prompt", ""),
+            }
+        )
 
     @bp.post("/api/tasks/<task_id>/answer")
     def api_task_answer(task_id: str):
@@ -170,7 +187,7 @@ def create_manual_blueprint(get_visualizer_path: Callable[[], str]) -> Blueprint
         if not answer:
             return ("Answer must not be empty", 400)
 
-        if not (qdir / f"{task_id}.json").exists():
+        if not _TASK_ID_RE.fullmatch(task_id) or not (qdir / f"{task_id}.json").exists():
             return ("Task not found", 404)
 
         _write_answer(qdir, task_id, answer)
