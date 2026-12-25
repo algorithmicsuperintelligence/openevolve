@@ -12,7 +12,12 @@ import numpy as np
 from openevolve import run_evolution
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
-from openevolve.population import ArchiveDecision, MigrationMove, PopulationStrategy
+from openevolve.population import (
+    ArchiveDecision,
+    MigrationMove,
+    PopulationStrategy,
+    pareto_inspirations,
+)
 from openevolve.process_parallel import ProcessParallelController, SerializableResult
 
 
@@ -48,6 +53,50 @@ class TestPopulationStrategy(unittest.TestCase):
             self.config.exploitation_ratio = 1
             _, inspirations = db.sample_from_island(1, num_inspirations=3)
         self.assertEqual([p.id for p in inspirations], ["fast", "accurate"])
+
+    def test_pareto_inspirations_sample_only_valid_tradeoffs(self):
+        select = pareto_inspirations(maximize="accuracy", minimize="latency")
+        db = ProgramDatabase(self.config, PopulationStrategy(select_inspirations=select))
+        seed = program("seed", 0.5)
+        seed.metrics.update(accuracy=1, latency=0)
+        db.add(seed, target_island=1)
+        for pid, quality, cost in [
+            ("accurate", 0.9, 8),
+            ("tie", 0.9, 8),
+            ("slower", 0.9, 9),
+            ("middle", 0.8, 5),
+            ("dominated", 0.7, 5),
+            ("fast", 0.6, 2),
+        ]:
+            candidate = program(pid, 0.3)
+            candidate.metrics.update(accuracy=quality, latency=cost)
+            db.add(candidate, target_island=1)
+        other = program("other", 1)
+        other.metrics.update(accuracy=1, latency=0)
+        db.add(other, target_island=0)
+        self.config.exploration_ratio = 0
+        self.config.exploitation_ratio = 1
+        with patch.object(db, "_sample_from_archive_for_island", return_value=seed):
+            for n, expected in [
+                (1, ["accurate"]),
+                (2, ["accurate", "fast"]),
+                (5, ["accurate", "middle", "fast"]),
+            ]:
+                _, selected = db.sample_from_island(1, num_inspirations=n)
+                self.assertEqual([p.id for p in selected], expected)
+
+    def test_pareto_inspirations_skip_incomplete_or_failed_evaluations(self):
+        db = ProgramDatabase(self.config)
+        db.add(program("parent", 1))
+        candidate = program("candidate", 0)
+        db.add(candidate, target_island=0)
+        select = pareto_inspirations(maximize="score", minimize="cost")
+        for invalid in [{}, {"cost": True}, {"cost": float("nan")}, {"cost": 1, "timeout": True}]:
+            candidate.metrics = {"score": 1, **invalid}
+            state = db._population_snapshot()
+            self.assertEqual(select(state, state.programs["parent"], 0, 2), [])
+        with self.assertRaises(ValueError):
+            pareto_inspirations(maximize="score", minimize="score")
 
     def test_invalid_inspirations_fail_before_worker_submission(self):
         config = Config()
