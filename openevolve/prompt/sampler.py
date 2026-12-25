@@ -629,10 +629,10 @@ class PromptSampler:
                 and self.config.include_changes_under_chars
                 and len(changes) < self.config.include_changes_under_chars
             ):
+                # The features share one line, but a summary has a line for each edit
                 features.append(
-                    self.template_manager.get_fragment("inspiration_changes_prefix").format(
-                        changes=changes
-                    )
+                    self.template_manager.get_fragment("inspiration_changes_prefix")
+                    + f" {' '.join(changes.split())}"
                 )
 
         # Analyze metrics for standout characteristics
@@ -645,11 +645,15 @@ class PromptSampler:
             ):
                 if value >= 0.9:
                     features.append(
-                        f"{self.template_manager.get_fragment('inspiration_metrics_excellent').format(metric_name=metric_name, value=value)}"
+                        self.template_manager.get_fragment(
+                            "inspiration_metrics_excellent", metric_name=metric_name, value=value
+                        )
                     )
                 elif value <= 0.3:
                     features.append(
-                        f"{self.template_manager.get_fragment('inspiration_metrics_alternative').format(metric_name=metric_name)}"
+                        self.template_manager.get_fragment(
+                            "inspiration_metrics_alternative", metric_name=metric_name
+                        )
                     )
 
         # Code-based features (simple heuristics)
@@ -683,9 +687,8 @@ class PromptSampler:
         if not features:
             program_type = self._determine_program_type(program)
             features.append(
-                self.template_manager.get_fragment("inspiration_no_features_postfix").format(
-                    program_type=program_type
-                )
+                f"{program_type} "
+                + self.template_manager.get_fragment("inspiration_no_features_postfix")
             )
 
         # Use num_top_programs as limit for features (similar to how we limit programs)

@@ -181,6 +181,80 @@ class TestPromptSampler(unittest.TestCase):
         self.assertIn("Key features: Observed: score (0.0000)", prompt["user"])
         self.assertNotIn("Metric: score", prompt["user"])
 
+    def test_inspiration_shows_its_change_and_standout_metrics(self):
+        prompt = self.prompt_sampler.build_prompt(
+            inspirations=[
+                {
+                    "code": "x = 1",
+                    "metrics": {"score": 0.95, "speed": 0.2},
+                    "metadata": {"changes": "Use a faster loop"},
+                }
+            ],
+        )["user"]
+        self.assertIn(
+            "Unique approach: Modification: Use a faster loop, "
+            "Excellent score (0.950), Alternative speed approach\n",
+            prompt,
+        )
+
+    def test_inspiration_keeps_a_multi_line_change_on_one_line(self):
+        changes = "Change 1: 'x = 1' to 'x = 2'\nChange 2: Replace:\n  y = 1\nwith:\n  y = 2"
+        prompt = self.prompt_sampler.build_prompt(
+            inspirations=[{"metrics": {"score": 0.95}, "metadata": {"changes": changes}}],
+        )["user"]
+        self.assertIn(
+            "Unique approach: Modification: Change 1: 'x = 1' to 'x = 2' "
+            "Change 2: Replace: y = 1 with: y = 2, Excellent score (0.950)\n",
+            prompt,
+        )
+
+    def test_inspiration_without_standout_features_shows_its_type(self):
+        prompt = self.prompt_sampler.build_prompt(inspirations=[{"metrics": {"score": 0.5}}])[
+            "user"
+        ]
+        self.assertIn("Unique approach: Experimental approach to the problem\n", prompt)
+
+    def test_no_bundled_fragment_is_missing_or_fails_to_format(self):
+        config = Config()
+        config.prompt.num_previous_attempts = 4
+        config.prompt.num_top_programs = 7  # also the limit of features per inspiration
+        sampler = PromptSampler(config.prompt)
+        busy_code = (
+            "import numpy\nclass A:\n  def __init__(self):\n    for i in x:\n      while i: pass"
+        )
+        shared = {
+            "current_program": "x" * 501,
+            "program_metrics": {"combined_score": 0.5, "size": 3},
+            "previous_programs": [
+                {"metrics": {"a": 1, "b": 1}, "metadata": {"parent_metrics": parent}}
+                for parent in ({"a": 0, "b": 0}, {"a": 2, "b": 2}, {"a": 0, "b": 2}, {})
+            ],
+            "top_programs": [{"metrics": {"score": 0.5}}] * 8,
+            "inspirations": [
+                {
+                    "code": busy_code,
+                    "metrics": {"score": 0.95, "speed": 0.2},
+                    "metadata": {"changes": "Use a faster loop"},
+                },
+                {"code": "x = 1\n" * 50},
+                *({"metrics": {"combined_score": score}} for score in (0.85, 0.7, 0.5, 0.35)),
+                *({"metadata": {marker: True}} for marker in ("diverse", "migrant", "random")),
+            ],
+            "program_artifacts": {"stdout": "ok"},
+        }
+        prompts = [
+            sampler.build_prompt(
+                **shared,
+                lineage_parent_metrics={"combined_score": parent_score},
+                feature_dimensions=dimensions,
+            )["user"]
+            for parent_score, dimensions in ((0.4, ["size"]), (0.5, ["missing"]), (0.6, None))
+        ]
+        prompts.append(sampler.build_prompt()["user"])
+        for prompt in prompts:
+            self.assertNotIn("[Fragment formatting error", prompt)
+            self.assertNotIn("[Missing fragment", prompt)
+
     def test_evaluation_template_shows_numeric_scalar_scores(self):
         """Bracketed placeholders like [score] make small judges answer with arrays."""
         templates = {
