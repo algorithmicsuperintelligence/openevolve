@@ -20,7 +20,7 @@
 
 ---
 
-OpenEvolve is an open-source implementation of Google DeepMind's AlphaEvolve. It uses LLMs to mutate programs and evolves them with MAP-Elites and island populations, so you can point it at any problem you can score. It has become a standard tool and baseline for LLM-driven algorithm discovery: **cited in hundreds of research papers**, with 7,600+ GitHub stars, 1,200+ forks, 80+ contributors and 17,000+ monthly PyPI downloads.
+OpenEvolve is an open-source implementation of Google DeepMind's AlphaEvolve. It uses LLMs to mutate programs and evolves them with MAP-Elites and island populations, so you can point it at any problem you can score. It has become a standard tool and baseline for LLM-driven algorithm discovery: **cited in hundreds of research papers**, with 8,000+ GitHub stars, 1,250+ forks, 110+ contributors and 90,000+ monthly PyPI downloads.
 
 ## Used In Research
 
@@ -76,9 +76,9 @@ Using OpenEvolve in your work? Open a pull request to add it here, and see [Cita
 | Aspect              | Manual Optimization         | OpenEvolve                        |
 | ------------------- | --------------------------- | --------------------------------- |
 | Time to solution    | Days to weeks               | Hours                             |
-| Exploration breadth | Limited by human creativity | Unlimited LLM creativity          |
-| Reproducibility     | Hard to replicate           | Fully deterministic               |
-| Multi-objective     | Complex tradeoffs           | Automatic Pareto optimization     |
+| Exploration breadth | Limited by human creativity | LLM-proposed variants across diverse niches |
+| Reproducibility     | Hard to replicate           | Seeded sampling and checkpoints   |
+| Multi-objective     | Complex tradeoffs           | Multi-metric scoring, optional Pareto inspirations |
 | Scaling             | Doesn't scale               | Parallel evolution across islands |
 
 ## Quick Start
