@@ -142,9 +142,27 @@ class PromptSampler:
             current_program, program_metrics, lineage_parent_metrics, feature_dimensions
         )
 
-        # Format evolution history
+        # Only the built-in evolution prompts guarantee a separate, complete
+        # Current Program section. Custom templates may rely on the history alone.
+        can_reference_current = (
+            user_template_key in ("diff_user", "full_rewrite_user")
+            and not self.config.programs_as_changes_description
+            and not (
+                self.config.use_template_stochasticity
+                and self.config.template_variations.get("current_program")
+            )
+            and all(
+                self.template_manager.is_default(key)
+                for key in (user_template_key, "evolution_history", "top_program")
+            )
+        )
         evolution_history = self._format_evolution_history(
-            previous_programs, top_programs, inspirations, language, feature_dimensions
+            previous_programs,
+            top_programs,
+            inspirations,
+            language,
+            feature_dimensions,
+            current_program=current_program if can_reference_current else None,
         )
 
         # Format artifacts section if enabled and available
@@ -265,12 +283,18 @@ class PromptSampler:
         inspirations: List[Dict[str, Any]],
         language: str,
         feature_dimensions: Optional[List[str]] = None,
+        current_program: Optional[str] = None,
     ) -> str:
         """Format the evolution history for the prompt"""
         # Get templates
         history_template = self.template_manager.get_template("evolution_history")
         previous_attempt_template = self.template_manager.get_template("previous_attempt")
         top_program_template = self.template_manager.get_template("top_program")
+
+        def template_for(code: str) -> str:
+            if current_program and code == current_program:
+                return self.template_manager.get_template("current_program_reference")
+            return top_program_template
 
         # Format previous attempts (most recent first)
         previous_attempts_str = ""
@@ -400,7 +424,7 @@ class PromptSampler:
             key_features_str = ", ".join(key_features)
 
             top_programs_str += (
-                top_program_template.format(
+                template_for(program_code).format(
                     program_number=i + 1,
                     score=f"{score:.4f}",
                     language=("text" if self.config.programs_as_changes_description else language),
@@ -459,7 +483,7 @@ class PromptSampler:
                     key_features_str = ", ".join(key_features)
 
                     diverse_programs_str += (
-                        top_program_template.format(
+                        template_for(program_code).format(
                             program_number=f"D{i + 1}",
                             score=f"{score:.4f}",
                             language=(

@@ -851,6 +851,19 @@ def _is_failed_program_metrics(metrics: Dict[str, Any]) -> bool:
     return is_failed_evaluation(metrics)
 
 
+def meets_target_score(metrics: Dict[str, Any], target_score: Optional[float]) -> bool:
+    """Only a finite combined score from a successful evaluation can satisfy the target."""
+    if target_score is None or not metrics or _is_failed_program_metrics(metrics):
+        return False
+    score = metrics.get("combined_score")
+    return (
+        isinstance(score, (int, float))
+        and not isinstance(score, bool)
+        and math.isfinite(float(score))
+        and float(score) >= target_score
+    )
+
+
 def _executor_kwargs(num_workers: int, max_tasks_per_child: Optional[int]) -> Dict[str, Any]:
     """Build the ProcessPoolExecutor kwargs for the evaluation pool.
 
@@ -1451,27 +1464,13 @@ class ProcessParallelController:
                         completed_iteration, checkpoint_callback, is_new_best=is_new_best
                     )
 
-                    # Check target score: verify combined_score is genuine numeric data
-                    # (avoid treating boolean flags like True as 1.0, NaN, or failed/timed-out
-                    # evaluations as meeting targets).
-                    if (
-                        not self.token_budget_exhausted
-                        and target_score is not None
-                        and child_program.metrics
-                        and not _is_failed_program_metrics(child_program.metrics)
+                    if not self.token_budget_exhausted and meets_target_score(
+                        child_program.metrics, target_score
                     ):
-                        target_metric_val = child_program.metrics.get("combined_score")
-                        if (
-                            target_metric_val is not None
-                            and isinstance(target_metric_val, (int, float))
-                            and not isinstance(target_metric_val, bool)
-                            and math.isfinite(float(target_metric_val))
-                            and float(target_metric_val) >= target_score
-                        ):
-                            logger.info(
-                                f"Target score {target_score} reached at iteration {completed_iteration}"
-                            )
-                            break
+                        logger.info(
+                            f"Target score {target_score} reached at iteration {completed_iteration}"
+                        )
+                        break
 
                     # Check early stopping
                     if (

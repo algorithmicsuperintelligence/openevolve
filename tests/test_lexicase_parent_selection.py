@@ -31,7 +31,7 @@ from openevolve.config import (
 )
 from openevolve.database import Program, ProgramDatabase
 from openevolve.lexicase import EpsilonLexicaseSelector
-from openevolve.population import PopulationStrategy
+from openevolve.population import PopulationStrategy, pareto_inspirations
 from openevolve.process_parallel import SerializableResult
 
 
@@ -451,6 +451,30 @@ class TestLexicaseDatabase(unittest.TestCase):
         for _ in range(30):
             parent, _ = db.sample_from_island(0, num_inspirations=0)
             self.assertEqual(parent.id, "q4")
+
+    def test_pareto_inspirations_exclude_the_selected_parent(self):
+        config = make_config(make_lexicase(cases=(("case_00", "min"),), mode="fixed"))
+        select = pareto_inspirations(maximize="quality", minimize="cost")
+        db = ProgramDatabase(config, PopulationStrategy(select_inspirations=select))
+        add_program(db, "other", {"case_00": 0, "quality": 10, "cost": 0}, island=0)
+        for pid, error, quality, cost in [
+            ("specialist", 0, 9, 1),
+            ("accurate", 1, 8, 5),
+            ("fast", 2, 6, 2),
+            ("dominated", 3, 5, 3),
+        ]:
+            add_program(db, pid, {"case_00": error, "quality": quality, "cost": cost}, island=1)
+
+        parent, inspirations = db.sample_from_island(1, num_inspirations=3)
+        self.assertEqual(parent.id, "specialist")
+        self.assertEqual([p.id for p in inspirations], ["accurate", "fast"])
+
+        db.population_strategy = PopulationStrategy(
+            select_parent=lambda state, island: "fast", select_inspirations=select
+        )
+        parent, inspirations = db.sample_from_island(1, num_inspirations=3)
+        self.assertEqual(parent.id, "fast")
+        self.assertEqual([p.id for p in inspirations], ["specialist"])
 
     def test_empty_island_falls_back_to_default(self):
         parent, _ = self.db.sample_from_island(1, num_inspirations=0)
