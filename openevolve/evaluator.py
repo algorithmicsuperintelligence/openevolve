@@ -33,6 +33,7 @@ from openevolve.prompt.templates import TemplateManager
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
+    fits_in_float,
     get_fitness_score,
     is_failed_evaluation,
     safe_numeric_average,
@@ -140,6 +141,16 @@ def _native_metric_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_native_metric_value(item) for item in value]
     return value
+
+
+def _cascade_metric_value(value: Union[bool, int, float]) -> Union[bool, int, float]:
+    """Convert a stage metric to float, keeping flags and integers too large for a float"""
+    if isinstance(value, bool):
+        return value
+    try:
+        return float(value)
+    except OverflowError:
+        return value
 
 
 logger = logging.getLogger(__name__)
@@ -594,11 +605,7 @@ class Evaluator:
                         if "combined_score" in eval_result.metrics:
                             # Original combined_score is just accuracy
                             accuracy = eval_result.metrics["combined_score"]
-                            if (
-                                isinstance(accuracy, (int, float))
-                                and not isinstance(accuracy, bool)
-                                and not math.isnan(float(accuracy))
-                            ):
+                            if fits_in_float(accuracy) and not math.isnan(accuracy):
                                 # Combine with LLM average (70% accuracy, 30% LLM quality)
                                 eval_result.metrics["combined_score"] = (
                                     float(accuracy) * 0.7 + llm_average * 0.3
@@ -785,7 +792,7 @@ class Evaluator:
         failure_metrics: Dict[str, Any] = {}
         for name, value in prior_result.metrics.items():
             if isinstance(value, (int, float)) and name != "error":
-                failure_metrics[name] = value if isinstance(value, bool) else float(value)
+                failure_metrics[name] = _cascade_metric_value(value)
         failure_metrics["combined_score"] = self._failure_combined_score(prior_result.metrics)
         failure_metrics[stage_passed_key] = 0.0
         failure_metrics["error"] = 0.0
@@ -808,17 +815,17 @@ class Evaluator:
         merged_metrics: Dict[str, Any] = {}
         for name, value in prior_metrics.items():
             if isinstance(value, (int, float)) and name != "error":
-                merged_metrics[name] = value if isinstance(value, bool) else float(value)
+                merged_metrics[name] = _cascade_metric_value(value)
 
         for name, value in stage_metrics.items():
             if isinstance(value, (int, float)) and name != "error":
-                merged_metrics[name] = value if isinstance(value, bool) else float(value)
+                merged_metrics[name] = _cascade_metric_value(value)
 
         if self._is_failed_evaluation(stage_metrics):
             if "error" in stage_metrics and stage_metrics["error"] is not None:
                 err_val = stage_metrics["error"]
                 if isinstance(err_val, (int, float)) and not isinstance(err_val, bool):
-                    merged_metrics["error"] = float(err_val)
+                    merged_metrics["error"] = _cascade_metric_value(err_val)
                 else:
                     merged_metrics["error"] = err_val
             else:
@@ -829,7 +836,7 @@ class Evaluator:
                 "combined_score" in stage_metrics
                 and isinstance(stage_combined, (int, float))
                 and not isinstance(stage_combined, bool)
-                and not math.isnan(float(stage_combined))
+                and stage_combined == stage_combined  # not NaN
             )
             if not has_valid_stage_combined:
                 merged_metrics["combined_score"] = self._failure_combined_score(prior_metrics)
