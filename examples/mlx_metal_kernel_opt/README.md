@@ -101,7 +101,7 @@ The full run output directory is intentionally git-ignored (see `.gitignore`) to
 
 ## References
 
-- [OpenEvolve](https://github.com/codelion/openevolve)
+- [OpenEvolve](https://github.com/algorithmicsuperintelligence/openevolve)
 - [MLX](https://github.com/ml-explore/mlx)
 - [MLX-LM](https://github.com/ml-explore/mlx-examples)
 - [KernelBench](https://github.com/ScalingIntelligence/KernelBench)

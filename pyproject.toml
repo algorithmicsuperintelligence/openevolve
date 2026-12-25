@@ -5,11 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openevolve"
 dynamic = ["version"]
-description = "Open-source implementation of AlphaEvolve"
+description = "Open-source implementation of AlphaEvolve: an evolutionary coding agent that uses LLMs to discover and optimize algorithms."
+keywords = ["alphaevolve", "evolutionary-algorithms", "genetic-programming", "map-elites", "quality-diversity", "llm", "large-language-models", "coding-agent", "program-synthesis", "algorithm-discovery", "code-optimization", "scientific-discovery"]
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "codelion" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Code Generators",
+]
 dependencies = [
     "openai>=1.0.0",
     "pyyaml>=6.0",
@@ -49,6 +64,13 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
+
+[project.urls]
+Homepage = "https://github.com/algorithmicsuperintelligence/openevolve"
+Repository = "https://github.com/algorithmicsuperintelligence/openevolve"
+Documentation = "https://github.com/algorithmicsuperintelligence/openevolve/tree/main/docs"
+Issues = "https://github.com/algorithmicsuperintelligence/openevolve/issues"
+Changelog = "https://github.com/algorithmicsuperintelligence/openevolve/releases"
 
 [project.scripts]
 openevolve-run = "openevolve.cli:main"

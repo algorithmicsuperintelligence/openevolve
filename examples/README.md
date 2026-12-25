@@ -385,6 +385,6 @@ python ../../openevolve-run.py initial_program.py evaluator.py --config config_p
 
 - 📖 See individual example READMEs for detailed walkthroughs
 - 🔍 Check the main [OpenEvolve documentation](../README.md)
-- 💬 Open issues on the [GitHub repository](https://github.com/codelion/openevolve)
+- 💬 Open issues on the [GitHub repository](https://github.com/algorithmicsuperintelligence/openevolve)
 
 Each example is self-contained and includes all necessary files to get started. Pick an example similar to your use case and adapt it to your specific problem!

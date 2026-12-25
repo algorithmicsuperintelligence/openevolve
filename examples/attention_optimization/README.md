@@ -25,7 +25,7 @@ Key features:
 
 ```bash
 # Clone OpenEvolve
-git clone https://github.com/codelion/openevolve
+git clone https://github.com/algorithmicsuperintelligence/openevolve
 cd openevolve/examples/attention_optimization
 
 # Verify MLIR tools

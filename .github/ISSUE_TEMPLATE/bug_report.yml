@@ -1,0 +1,36 @@
+name: Bug report
+description: Something is not working as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Include what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The command or code you ran, and the relevant part of your config.yaml. Remove any API keys.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Error output or traceback. Remove any API keys.
+      render: shell
+  - type: input
+    id: model
+    attributes:
+      label: Model and provider
+      placeholder: gemini-2.5-flash through an OpenAI-compatible endpoint
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OpenEvolve version, Python version, operating system, and install method (pip, Docker, source).
+    validations:
+      required: true
