@@ -211,7 +211,8 @@ async def _run_evolution_async(
             best_score=best_score,
             best_code=best_code,
             metrics=metrics,
-            output_dir=actual_output_dir if not cleanup else None,
+            # Only a temp dir is removed on cleanup; any other output dir stays
+            output_dir=None if temp_dir else actual_output_dir,
         )
 
     finally:

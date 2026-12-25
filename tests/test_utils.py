@@ -47,6 +47,7 @@ def setup_test_env():
 
 def get_test_client(base_url: str = DEFAULT_BASE_URL) -> OpenAI:
     """Get OpenAI client configured for local optillm"""
+    # frame: ignore[CWE-798] placeholder key for a local test server
     return OpenAI(api_key="optillm", base_url=base_url)
 
 
@@ -161,6 +162,7 @@ def get_integration_config(port: int = DEFAULT_PORT) -> Config:
     base_url = f"http://localhost:{port}/v1"
     config.llm.api_base = base_url
     config.llm.models = [
+        # frame: ignore[CWE-798] placeholder key for a local test server
         LLMModelConfig(
             name=TEST_MODEL,
             api_key="optillm",

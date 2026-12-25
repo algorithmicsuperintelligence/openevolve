@@ -110,7 +110,9 @@ def evaluate(program_path):
         marker_path = os.path.join(self.test_dir, "worker.pid")
         future = executor.submit(_slow_test_worker, marker_path)
 
-        deadline = time.monotonic() + 5
+        # A spawned worker can take seconds to start on a loaded machine; this
+        # only bounds the wait for it, the timing check is on stop() below
+        deadline = time.monotonic() + 30
         while not os.path.exists(marker_path) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(os.path.exists(marker_path))

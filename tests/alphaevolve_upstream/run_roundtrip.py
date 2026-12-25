@@ -77,6 +77,7 @@ def main():
     output.rename(relocated)
     experiment = json.loads((relocated / "experiment.json").read_text())
     settings = json.loads((relocated / "evaluation.json").read_text())
+    # frame: ignore[CWE-798] placeholder key for a local test server
     imported = config_from_alphaevolve(
         experiment, api_base="http://127.0.0.1:1/v1", api_key="roundtrip-placeholder"
     )

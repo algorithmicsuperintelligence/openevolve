@@ -7,8 +7,9 @@ import re as _re
 import shutil
 from numbers import Number
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, render_template
+from flask import Flask, abort, jsonify, render_template, request
 from manual import create_manual_blueprint
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ def load_evolution_data(checkpoint_folder):
     if not os.path.exists(meta_path) or not os.path.exists(programs_dir):
         logger.info(f"Missing metadata.json or programs dir in {checkpoint_folder}")
         return {"archive": [], "nodes": [], "edges": [], "checkpoint_dir": checkpoint_folder}
+    # The checkpoint path is the operator's own --path / EVOLVE_OUTPUT, not request data.
+    # frame: ignore[path_traversal]
     with open(meta_path) as f:
         meta = json.load(f)
 
@@ -63,6 +66,8 @@ def load_evolution_data(checkpoint_folder):
             pids.add(pid)
 
             if os.path.exists(prog_path):
+                # A program file inside the operator's checkpoint directory.
+                # frame: ignore[path_traversal]
                 with open(prog_path) as pf:
                     prog = json.load(pf)
                     sanitize_program_for_visualization(prog)
@@ -191,6 +196,47 @@ def run_static_export(args):
     )
 
 
+_LOOPBACK_HOSTNAMES = {"localhost", "127.0.0.1", "::1"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _hostname(host: str) -> str:
+    """Hostname of a Host header or netloc, without port or IPv6 brackets."""
+    if host.count(":") > 1 and not host.startswith("["):
+        return host.lower()  # a bare IPv6 address such as ::1
+    return (urlsplit("//" + host).hostname or "").lower()
+
+
+def _is_loopback(host: str) -> bool:
+    return _hostname(host) in _LOOPBACK_HOSTNAMES
+
+
+# Bound to a loopback address unless main() is told otherwise; set before serving.
+app.config.setdefault("LOOPBACK_ONLY", True)
+
+
+@app.before_request
+def _reject_foreign_requests():
+    """Refuse requests that a web page on another site could make on the user's behalf.
+
+    In manual mode an answer posted to this server becomes code the evaluator
+    runs, so a page on another site must not be able to submit one (a
+    cross-site form POST) or read the task list by pointing its own hostname
+    at 127.0.0.1 (DNS rebinding).
+    """
+    if app.config.get("LOOPBACK_ONLY") and not _is_loopback(request.host):
+        abort(403)
+    if request.method in _SAFE_METHODS:
+        return None
+    site = request.headers.get("Sec-Fetch-Site")
+    if site and site not in ("same-origin", "none"):
+        abort(403)
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc.lower() != request.host.lower():
+        abort(403)
+    return None
+
+
 # Manual mode blueprint mounted at /manual
 app.register_blueprint(
     create_manual_blueprint(lambda: os.environ.get("EVOLVE_OUTPUT", "examples/"))
@@ -237,6 +283,7 @@ if __name__ == "__main__":
         run_static_export(args)
 
     os.environ["EVOLVE_OUTPUT"] = args.path
+    app.config["LOOPBACK_ONLY"] = _is_loopback(args.host)
     logger.info(
         f"Starting server at http://{args.host}:{args.port} with log level {args.log_level.upper()}"
     )

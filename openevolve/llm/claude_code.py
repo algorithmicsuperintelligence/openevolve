@@ -30,6 +30,10 @@ from openevolve.llm.base import LLMInterface
 logger = logging.getLogger(__name__)
 
 
+# Per-call spending cap (USD) when the model config does not set max_budget_usd
+DEFAULT_MAX_BUDGET_USD = 1.0
+
+
 class ClaudeCodeLLM(LLMInterface):
     """LLM interface that uses the Claude Code CLI for generation.
 
@@ -45,7 +49,10 @@ class ClaudeCodeLLM(LLMInterface):
         self.weight = getattr(model_cfg, "weight", 1.0)
         self.retries = getattr(model_cfg, "retries", 3)
         self.retry_delay = getattr(model_cfg, "retry_delay", 5)
-        self.max_budget_usd = getattr(model_cfg, "max_budget_usd", 1.0)
+        # LLMModelConfig.max_budget_usd is None unless set, so a getattr default alone
+        # would never apply and the CLI would get "--max-budget-usd None".
+        budget = getattr(model_cfg, "max_budget_usd", None)
+        self.max_budget_usd = DEFAULT_MAX_BUDGET_USD if budget is None else budget
         self.cwd = getattr(model_cfg, "cwd", None)
         logger.info(f"Initialized ClaudeCodeLLM with model: {self.model}")
 
@@ -76,7 +83,9 @@ class ClaudeCodeLLM(LLMInterface):
         if system_message:
             cmd.extend(["--system-prompt", system_message])
 
-        budget = kwargs.get("max_budget_usd", self.max_budget_usd)
+        budget = kwargs.get("max_budget_usd")
+        if budget is None:
+            budget = self.max_budget_usd
         cmd.extend(["--max-budget-usd", str(budget)])
 
         # The prompt goes through stdin: as one argv string it hits Linux's 128 KiB

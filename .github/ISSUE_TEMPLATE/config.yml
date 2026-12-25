@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question or idea
+    url: https://github.com/algorithmicsuperintelligence/openevolve/discussions
+    about: Ask for help or discuss an idea with the community
+  - name: Security vulnerability
+    url: https://github.com/algorithmicsuperintelligence/openevolve/security/advisories/new
+    about: Report a vulnerability privately

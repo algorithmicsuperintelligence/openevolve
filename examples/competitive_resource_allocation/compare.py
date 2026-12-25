@@ -110,6 +110,7 @@ def config(port, name, seed):
     cfg.evaluator.max_retries = 0
     cfg.evaluator.parallel_evaluations = 1
     cfg.llm.models = [
+        # frame: ignore[CWE-798] placeholder key for a local test server
         LLMModelConfig(
             name=name,
             api_base=f"http://127.0.0.1:{port}/v1",

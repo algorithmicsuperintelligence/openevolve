@@ -5,11 +5,26 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openevolve"
 dynamic = ["version"]
-description = "Open-source implementation of AlphaEvolve"
+description = "Open-source implementation of AlphaEvolve: an evolutionary coding agent that uses LLMs to discover and optimize algorithms."
+keywords = ["alphaevolve", "evolutionary-algorithms", "genetic-programming", "map-elites", "quality-diversity", "llm", "large-language-models", "coding-agent", "program-synthesis", "algorithm-discovery", "code-optimization", "scientific-discovery"]
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "codelion" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Code Generators",
+]
 dependencies = [
     "openai>=1.0.0",
     "pyyaml>=6.0",
@@ -25,6 +40,8 @@ alphaevolve-env = ["python-dotenv>=1.0,<2"]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
+    "coverage>=7.0",
+    "h5py>=3.0",
     "scipy>=1.7.0",
     "black>=22.0.0",
     "isort>=5.10.0",
@@ -39,6 +56,15 @@ line-length = 100
 target-version = ['py310']
 include = '\.pyi?$'
 
+[tool.coverage.run]
+source = ["openevolve"]
+
+[tool.coverage.report]
+# CI fails below this line coverage (unit tests only). Raise it as coverage improves.
+fail_under = 90
+show_missing = false
+skip_covered = true
+
 [tool.isort]
 profile = "black"
 line_length = 100
@@ -49,6 +75,13 @@ warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
 disallow_incomplete_defs = true
+
+[project.urls]
+Homepage = "https://github.com/algorithmicsuperintelligence/openevolve"
+Repository = "https://github.com/algorithmicsuperintelligence/openevolve"
+Documentation = "https://github.com/algorithmicsuperintelligence/openevolve/tree/main/docs"
+Issues = "https://github.com/algorithmicsuperintelligence/openevolve/issues"
+Changelog = "https://github.com/algorithmicsuperintelligence/openevolve/releases"
 
 [project.scripts]
 openevolve-run = "openevolve.cli:main"

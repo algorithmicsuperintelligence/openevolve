@@ -48,8 +48,9 @@ import { selectListNodeById } from './list.js';
             const width = +svg.attr('width');
             const height = +svg.attr('height');
             const graphHeight = Math.max(400, (maxGen - minGen + 1) * 48 + margin.top + margin.bottom);
-            let yScales = {};
+            let yScales = Object.create(null);
             islands.forEach((island, i) => {
+                if (island === '__proto__' || island === 'constructor' || island === 'prototype') return;
                 yScales[island] = d3.scaleLinear()
                     .domain([minGen, maxGen]).nice()
                     .range([margin.top + i*graphHeight, margin.top + (i+1)*graphHeight - margin.bottom]);
@@ -413,8 +414,9 @@ function updatePerformanceGraph(nodes, options = {}) {
     // Remove old axes/labels
     g.selectAll('.axis, .axis-label, .island-label, .nan-label, .nan-box').remove();
     // Y scales per island
-    let yScales = {};
+    let yScales = Object.create(null);
     islands.forEach((island, i) => {
+        if (island === '__proto__' || island === 'constructor' || island === 'prototype') return;
         yScales[island] = d3.scaleLinear()
             .domain([minGen, maxGen]).nice()
             .range([margin.top + i*graphHeight, margin.top + (i+1)*graphHeight - margin.bottom]);

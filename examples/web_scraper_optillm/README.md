@@ -1,6 +1,6 @@
 # Web Scraper Evolution with optillm
 
-This example demonstrates how to use [optillm](https://github.com/codelion/optillm) with OpenEvolve to leverage test-time compute techniques for improved code evolution accuracy. We'll evolve a web scraper that extracts structured data from documentation pages, showcasing two key optillm features:
+This example demonstrates how to use [optillm](https://github.com/algorithmicsuperintelligence/optillm) with OpenEvolve to leverage test-time compute techniques for improved code evolution accuracy. We'll evolve a web scraper that extracts structured data from documentation pages, showcasing two key optillm features:
 
 1. **readurls plugin**: Automatically fetches webpage content when URLs are mentioned in prompts
 2. **Inference optimization**: Uses techniques like Mixture of Agents (MoA) to improve response accuracy
@@ -51,7 +51,7 @@ This is an ideal problem for optillm because:
 
 ```bash
 # Clone optillm
-git clone https://github.com/codelion/optillm.git
+git clone https://github.com/algorithmicsuperintelligence/optillm.git
 cd optillm
 
 # Install dependencies
@@ -291,6 +291,6 @@ llm:
 
 ## Further Reading
 
-- [optillm Documentation](https://github.com/codelion/optillm)
+- [optillm Documentation](https://github.com/algorithmicsuperintelligence/optillm)
 - [OpenEvolve Configuration Guide](../../configs/default_config.yaml)
 - [Mixture of Agents Paper](https://arxiv.org/abs/2406.04692)

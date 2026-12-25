@@ -1,3 +1,4 @@
+import { escapeHtml } from './escape.js';
 import { allNodeData, archiveProgramIds, formatMetrics, renderMetricBar, getHighlightNodes, getSelectedMetric, setAllNodeData, selectedProgramId, setSelectedProgramId } from './main.js';
 import { showSidebar, setSidebarSticky, showSidebarContent } from './sidebar.js';
 import { selectProgram, scrollAndSelectNodeById } from './graph.js';
@@ -84,9 +85,9 @@ export function renderNodeList(nodes) {
             let minV = allVals.length ? Math.min(...allVals) : 0;
             let maxV = allVals.length ? Math.max(...allVals) : 1;
             selectedMetricRow = `<div class="node-info-row">
-                <span class="node-info-label" style="font-weight:bold;margin-bottom:1.5em;">${metric}:</span>
+                <span class="node-info-label" style="font-weight:bold;margin-bottom:1.5em;">${escapeHtml(metric)}:</span>
                 <span class="node-info-value" style="margin-bottom:1.5em;display:inline-block;">
-                  <span style="margin-right:0.7em;">${val}</span>
+                  <span style="margin-right:0.7em;">${escapeHtml(val)}</span>
                   <span style="display:inline-block;vertical-align:middle;min-width:60px;">${renderMetricBar(node.metrics[metric], minV, maxV)}</span>
                 </span>
             </div>`;
@@ -96,10 +97,10 @@ export function renderNodeList(nodes) {
         infoBlock.innerHTML = `
             <div class="node-info-table">
                 ${selectedMetricRow}
-                <div class="node-info-row"><span class="node-info-label">ID:</span><span class="node-info-value">${node.id}</span></div>
-                <div class="node-info-row"><span class="node-info-label">Gen:</span><span class="node-info-value">${node.generation ?? ''}</span></div>
-                <div class="node-info-row"><span class="node-info-label">Island:</span><span class="node-info-value">${node.island ?? ''}</span></div>
-                <div class="node-info-row"><span class="node-info-label">Parent:</span><span class="node-info-value"><a href="#" class="parent-link" data-parent="${node.parent_id ?? ''}">${node.parent_id ?? 'None'}</a></span></div>
+                <div class="node-info-row"><span class="node-info-label">ID:</span><span class="node-info-value">${escapeHtml(node.id)}</span></div>
+                <div class="node-info-row"><span class="node-info-label">Gen:</span><span class="node-info-value">${escapeHtml(node.generation ?? '')}</span></div>
+                <div class="node-info-row"><span class="node-info-label">Island:</span><span class="node-info-value">${escapeHtml(node.island ?? '')}</span></div>
+                <div class="node-info-row"><span class="node-info-label">Parent:</span><span class="node-info-value"><a href="#" class="parent-link" data-parent="${escapeHtml(node.parent_id ?? '')}">${escapeHtml(node.parent_id ?? 'None')}</a></span></div>
             </div>
         `;
         let metricsHtml = '<div class="metrics-block">';
@@ -110,7 +111,7 @@ export function renderNodeList(nodes) {
                 let allVals = nodes.map(n => (n.metrics && typeof n.metrics[k] === 'number') ? n.metrics[k] : null).filter(x => x !== null && isFinite(x));
                 let minV = allVals.length ? Math.min(...allVals) : 0;
                 let maxV = allVals.length ? Math.max(...allVals) : 1;
-                metricsHtml += `<div class="metric-row"><span class="metric-label">${k}:</span> <span class="metric-value">${val}</span>${renderMetricBar(v, minV, maxV)}</div>`;
+                metricsHtml += `<div class="metric-row"><span class="metric-label">${escapeHtml(k)}:</span> <span class="metric-value">${escapeHtml(val)}</span>${renderMetricBar(v, minV, maxV)}</div>`;
             });
         }
         metricsHtml += '</div>';
@@ -131,7 +132,7 @@ export function renderNodeList(nodes) {
         metricsBlock.style.flex = '1 1 0%';
         row.appendChild(infoBlock);
 
-        let openLink = `<a href="/program/${node.id}" target="_blank" class="open-in-new" style="font-size:0.95em;">[open in new window]</a>`;
+        let openLink = `<a href="/program/${encodeURIComponent(node.id)}" target="_blank" class="open-in-new" style="font-size:0.95em;">[open in new window]</a>`;
         const openDiv = document.createElement('div');
         openDiv.style.textAlign = 'center';
         openDiv.style.margin = '-0.5em 0 0.5em 0';

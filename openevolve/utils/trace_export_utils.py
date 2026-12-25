@@ -129,6 +129,7 @@ def export_traces_hdf5(
         for i, trace in enumerate(traces):
             trace_dict = trace.to_dict() if hasattr(trace, "to_dict") else trace
             trace_group = traces_group.create_group(f"trace_{i:06d}")
+            trace_json_keys = []
 
             for key, value in trace_dict.items():
                 if value is None:
@@ -137,6 +138,7 @@ def export_traces_hdf5(
                 if isinstance(value, dict):
                     # Store dictionaries as JSON strings in attributes
                     trace_group.attrs[key] = json.dumps(value)
+                    trace_json_keys.append(key)
                 elif isinstance(value, list):
                     # Convert lists to numpy arrays if possible
                     try:
@@ -145,6 +147,7 @@ def export_traces_hdf5(
                     except (ValueError, TypeError):
                         # Fall back to JSON for complex lists
                         trace_group.attrs[key] = json.dumps(value)
+                        trace_json_keys.append(key)
                 elif isinstance(value, str):
                     # Store strings as attributes
                     trace_group.attrs[key] = value
@@ -154,6 +157,11 @@ def export_traces_hdf5(
                 else:
                     # Store other types as JSON
                     trace_group.attrs[key] = json.dumps(value)
+                    trace_json_keys.append(key)
+
+            # Record which attributes hold JSON so plain strings that happen
+            # to start with "{" or "[" load back unchanged
+            trace_group.attrs[_HDF5_JSON_KEYS_ATTR] = json.dumps(trace_json_keys)
 
     logger.info(f"Exported {len(traces)} traces to {output_path}")
 
@@ -285,11 +293,21 @@ def load_traces_hdf5(input_path: Union[str, Path]) -> tuple[List[Dict[str, Any]]
                 trace_group = traces_group[trace_name]
                 trace_dict = {}
 
+                trace_json_keys = trace_group.attrs.get(_HDF5_JSON_KEYS_ATTR)
+                if trace_json_keys is not None:
+                    trace_json_keys = set(json.loads(trace_json_keys))
+
                 # Load attributes
                 for key in trace_group.attrs:
+                    if key == _HDF5_JSON_KEYS_ATTR:
+                        continue
                     value = trace_group.attrs[key]
-                    # Try to parse JSON strings
-                    if isinstance(value, str) and (value.startswith("{") or value.startswith("[")):
+                    if trace_json_keys is not None:
+                        trace_dict[key] = json.loads(value) if key in trace_json_keys else value
+                    # Files without the key list can't tell JSON from a string that looks like it
+                    elif isinstance(value, str) and (
+                        value.startswith("{") or value.startswith("[")
+                    ):
                         try:
                             trace_dict[key] = json.loads(value)
                         except json.JSONDecodeError:
@@ -367,13 +385,21 @@ def load_traces(
                 if first_bytes.startswith(b"\x89HDF"):
                     format = "hdf5"
                 elif first_bytes.startswith(b"{"):
-                    # Could be JSON or JSONL, check for newlines
+                    # JSONL: every line is a complete JSON value. A JSON
+                    # export is indented, so its first line alone won't parse.
                     f.seek(0)
-                    content = f.read(1000)
-                    if b"\n{" in content or b"\n[" in content:
-                        format = "jsonl"
-                    else:
+                    first_line = f.readline()
+                    try:
+                        first = json.loads(first_line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         format = "json"
+                    else:
+                        only_line = not f.read(4096).strip()
+                        # A compact single-line JSON export still has "traces"
+                        if only_line and isinstance(first, dict) and "traces" in first:
+                            format = "json"
+                        else:
+                            format = "jsonl"
                 else:
                     format = "jsonl"  # Default assumption
 

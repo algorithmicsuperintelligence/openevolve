@@ -92,13 +92,13 @@ class OpenAILLM(LLMInterface):
             self.client = None
         else:
             # Set up API client (normal mode)
-            # OpenAI client requires max_retries to be int, not None
-            max_retries = self.retries if self.retries is not None else 0
+            # generate_with_context retries on its own, honouring retries and
+            # retry_delay; SDK retries underneath would multiply the attempts
             self.client = openai.AsyncOpenAI(
                 api_key=self.api_key,
                 base_url=self.api_base,
                 timeout=self.timeout,
-                max_retries=max_retries,
+                max_retries=0,
             )
 
         # Only log unique models to reduce duplication
@@ -145,7 +145,9 @@ class OpenAILLM(LLMInterface):
 
         # Check if this is an OpenAI reasoning model based on model name pattern
         # This works for all endpoints (OpenAI, Azure, OptiLLM, OpenRouter, etc.)
-        model_lower = str(self.model).lower()
+        # Compare the bare model name so provider-prefixed IDs such as
+        # "openai/o3-mini" (OpenRouter, LiteLLM) are detected too
+        model_lower = str(self.model).lower().rsplit("/", 1)[-1]
         is_openai_reasoning_model = model_lower.startswith(OPENAI_REASONING_MODEL_PREFIXES)
 
         if is_openai_reasoning_model:

@@ -2253,13 +2253,14 @@ class ProgramDatabase:
             elite_ids = set()
             for island_map in self.island_feature_maps:
                 elite_ids.update(island_map.values())
+            # Within each tier, failed evaluations go before valid ones whatever their score.
             non_elite = sorted(
                 [p for p in all_programs if p.id not in elite_ids and p.id not in protected_ids],
-                key=lambda p: get_fitness_score(p.metrics, self.config.feature_dimensions),
+                key=self._program_rank_key,
             )
             elite = sorted(
                 [p for p in all_programs if p.id in elite_ids and p.id not in protected_ids],
-                key=lambda p: get_fitness_score(p.metrics, self.config.feature_dimensions),
+                key=self._program_rank_key,
             )
             programs_to_remove = non_elite[:num_to_remove]
             if len(programs_to_remove) < num_to_remove:
@@ -2382,11 +2383,8 @@ class ProgramDatabase:
             if not island_programs:
                 continue
 
-            # Sort by fitness (using combined_score or average metrics)
-            island_programs.sort(
-                key=lambda p: get_fitness_score(p.metrics, self.config.feature_dimensions),
-                reverse=True,
-            )
+            # Best first; a failed evaluation never takes a slot ahead of a valid program
+            island_programs.sort(key=self._program_rank_key, reverse=True)
 
             # Select top programs for migration
             num_to_migrate = max(1, int(len(island_programs) * self.migration_rate))
@@ -2520,12 +2518,7 @@ class ProgramDatabase:
                     ]
                     if island_programs:
                         # Sort by fitness and update
-                        best_program = max(
-                            island_programs,
-                            key=lambda p: get_fitness_score(
-                                p.metrics, self.config.feature_dimensions
-                            ),
-                        )
+                        best_program = max(island_programs, key=self._program_rank_key)
                         self.island_best_programs[i] = best_program.id
                         logger.debug(f"Recalculated island {i} best program: {best_program.id}")
 
@@ -2741,14 +2734,33 @@ class ProgramDatabase:
         self.diversity_reference_set = []
         logger.debug("Diversity cache invalidated")
 
+    @staticmethod
+    def _is_finite_feature_value(value: Any) -> bool:
+        """True for a finite real number (int, float or numpy scalar), False for bool,
+        NaN, +/-inf and non-numbers."""
+        if isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(value)
+        except (TypeError, ValueError):
+            return False
+
     def _update_feature_stats(self, feature_name: str, value: float) -> None:
         """
         Update statistics for a feature dimension
+
+        Non-finite values (NaN, +/-inf, e.g. a NaN combined_score mapped to -inf
+        by get_fitness_score) are not recorded: one of them in min/max would make
+        min-max scaling return NaN for every later value, collapsing them all
+        into bin 0 (#673). Such values are still placed at the ends of the
+        dimension by _scale_feature_value.
 
         Args:
             feature_name: Name of the feature dimension
             value: New value to incorporate into stats
         """
+        if not self._is_finite_feature_value(value):
+            return
         if feature_name not in self.feature_stats:
             self.feature_stats[feature_name] = {
                 "min": value,
@@ -2780,6 +2792,10 @@ class ProgramDatabase:
         Returns:
             Scaled value in range [0, 1]
         """
+        if not self._is_finite_feature_value(value):
+            # +inf sorts to the top of the dimension; -inf, NaN and non-numbers to the bottom
+            return 1.0 if value == math.inf else 0.0
+
         if feature_name not in self.feature_stats:
             # No stats yet, return normalized by a reasonable default
             return min(1.0, max(0.0, value))
@@ -2814,6 +2830,8 @@ class ProgramDatabase:
 
     def _scale_feature_value_minmax(self, feature_name: str, value: float) -> float:
         """Helper for min-max scaling"""
+        if not self._is_finite_feature_value(value):
+            return 1.0 if value == math.inf else 0.0
         if feature_name not in self.feature_stats:
             return min(1.0, max(0.0, value))
 
@@ -2875,11 +2893,27 @@ class ProgramDatabase:
         deserialized = {}
         for feature_name, stats in stats_dict.items():
             if isinstance(stats, dict):
-                # Ensure proper structure and types
+                # Ensure proper structure and types. Checkpoints written before #673
+                # could hold non-finite min/max/values; drop those so a resumed run
+                # does not keep collapsing every program into bin 0.
+                values = [
+                    v for v in stats.get("values", []) or [] if self._is_finite_feature_value(v)
+                ]
+                min_val = stats.get("min", 0.0)
+                max_val = stats.get("max", 1.0)
+                if not self._is_finite_feature_value(min_val):
+                    min_val = min(values) if values else None
+                if not self._is_finite_feature_value(max_val):
+                    max_val = max(values) if values else None
+                if min_val is None or max_val is None:
+                    logger.warning(
+                        f"Dropping feature_stats for '{feature_name}': no finite values to restore"
+                    )
+                    continue
                 deserialized_stats = {
-                    "min": float(stats.get("min", 0.0)),
-                    "max": float(stats.get("max", 1.0)),
-                    "values": list(stats.get("values", [])),
+                    "min": float(min_val),
+                    "max": float(max_val),
+                    "values": values,
                 }
                 deserialized[feature_name] = deserialized_stats
             else:
