@@ -4,56 +4,56 @@ on: [push, pull_request]
 
 jobs:
   unit-tests:
+    name: unit-tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported and newest tested Python
+        python-version: ['3.10', '3.13']
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
-
-      - name: Cache pip packages
-        uses: actions/cache@v3
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Run unit tests
+      - name: Run unit tests with coverage
         env:
           OPENAI_API_KEY: test  # Mock API key for unit tests
         run: |
           # Run unit tests (all tests except integration/)
-          python -m unittest discover -s tests -p "test_*.py" -v
-          
+          python -m coverage run -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Check coverage
+        # Fails if line coverage of the openevolve package drops below the floor in
+        # pyproject.toml ([tool.coverage.report] fail_under), so new code arrives
+        # with tests. Raise the floor as coverage improves; do not lower it.
+        run: python -m coverage report
+
   integration-tests:
     needs: unit-tests  # Only run if unit tests pass
     runs-on: ubuntu-latest
     timeout-minutes: 90  # Full integration suite (incl. real-LLM tests) can be slow
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-
-      - name: Cache pip packages
-        uses: actions/cache@v3
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
         run: |
@@ -65,7 +65,7 @@ jobs:
           pip install optillm math-verify
 
       - name: Cache HuggingFace models
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface
           key: ${{ runner.os }}-hf-codelion-dhara-250m

@@ -40,6 +40,7 @@ alphaevolve-env = ["python-dotenv>=1.0,<2"]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
+    "coverage>=7.0",
     "scipy>=1.7.0",
     "black>=22.0.0",
     "isort>=5.10.0",
@@ -53,6 +54,15 @@ dev = [
 line-length = 100
 target-version = ['py310']
 include = '\.pyi?$'
+
+[tool.coverage.run]
+source = ["openevolve"]
+
+[tool.coverage.report]
+# CI fails below this line coverage (unit tests only). Raise it as coverage improves.
+fail_under = 85
+show_missing = false
+skip_covered = true
 
 [tool.isort]
 profile = "black"
