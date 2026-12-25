@@ -364,6 +364,22 @@ and returns up to `limit` distinct IDs from the requested island, excluding
 the parent. It can return an empty list. The worker still omits programs
 already shown in the top or diverse sections. A zero limit skips the hook.
 
+For a quality/cost trade-off, you can sample the Pareto frontier directly:
+
+```python
+from openevolve.population import PopulationStrategy, pareto_inspirations
+
+strategy = PopulationStrategy(
+    select_inspirations=pareto_inspirations(maximize="accuracy", minimize="latency_ms")
+)
+```
+
+This leaves fitness and parent selection unchanged. Among successful non-parent
+programs with both metrics finite, the hook keeps the lowest latency at each
+accuracy only if it beats all higher-accuracy programs. Equal pairs use the
+smallest program ID. One slot gets the most accurate program. Two slots keep
+both extremes, and larger budgets sample evenly by rank along the frontier.
+
 ## Artifacts
 
 **Artifacts side-channel** provides rich feedback to accelerate evolution:
