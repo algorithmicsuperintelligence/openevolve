@@ -352,7 +352,13 @@ class TestSyncEntryPoint(CliTestCase):
             self.assertEqual(cli.main(), 1)
 
     def test_console_script_points_at_cli_main(self):
-        import tomllib
+        try:
+            import tomllib  # Python 3.11+
+        except ModuleNotFoundError:
+            try:
+                import tomli as tomllib  # Python 3.10
+            except ModuleNotFoundError:
+                self.skipTest("needs tomllib (3.11+) or tomli")
 
         with open(os.path.join(REPO_ROOT, "pyproject.toml"), "rb") as f:
             scripts = tomllib.load(f)["project"]["scripts"]
