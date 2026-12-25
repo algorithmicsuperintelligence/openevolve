@@ -76,6 +76,10 @@ class LLMModelConfig:
     top_p: float | None = None
     max_tokens: int = None
 
+    # Set when the model's own temperature is null in the config: it is not sent,
+    # and the shared temperature does not replace it
+    _omit_temperature: Optional[bool] = None
+
     # Request parameters
     timeout: int = None
     retries: int = None
@@ -216,6 +220,8 @@ class LLMConfig(LLMModelConfig):
         """Update model parameters for all models"""
         for model in self.models + self.evaluator_models:
             for key, value in args.items():
+                if key == "temperature" and model._omit_temperature and not overwrite:
+                    continue
                 if overwrite or getattr(model, key, None) is None:
                     setattr(model, key, value)
 
@@ -685,13 +691,7 @@ class Config:
             except re.error as e:
                 raise ValueError(f"Invalid regex pattern in diff_pattern: {e}")
 
-        # Remove None values for temperature and top_p to avoid dacite type errors;
-        # alternatively, pass check_types=False to dacite.from_dict, but that can hide other issues
         if "llm" in config_dict:
-            if "temperature" in config_dict["llm"] and config_dict["llm"]["temperature"] is None:
-                del config_dict["llm"]["temperature"]
-            if "top_p" in config_dict["llm"] and config_dict["llm"]["top_p"] is None:
-                del config_dict["llm"]["top_p"]
             # 'model' is not a config field (models are 'llm.models' or
             # 'llm.primary_model'), and dacite silently drops unknown keys. Left
             # unchecked, such configs pass validation with an empty model ensemble
@@ -702,6 +702,11 @@ class Config:
                     "Invalid config key 'llm.model'. Use 'llm.primary_model' or the "
                     "'llm.models' array instead (see README configuration section)."
                 )
+
+            for key in ("models", "evaluator_models"):
+                for entry in config_dict["llm"].get(key) or []:
+                    if isinstance(entry, dict) and entry.get("temperature", 0) is None:
+                        entry["_omit_temperature"] = True
 
         # dacite silently drops unknown keys; a typo inside the lexicase block
         # would otherwise disable the intended behavior without any warning.
