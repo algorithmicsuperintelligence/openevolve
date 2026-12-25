@@ -62,51 +62,77 @@ class TestSampleFromIslandRatios(unittest.TestCase):
             )
             self.db.add(program, target_island=2)
 
+    def _count_modes(self, draws):
+        """Run sample_from_island once per draw and count which helper it used.
+
+        Only the mode draw calls ``random.random()`` directly; the helpers use
+        ``random.choice``/``choices``. Feeding that one call from ``draws`` keeps
+        the counts independent of how many values the helpers consume, which
+        varies with set ordering (string hashing) between processes.
+        """
+        counts = {"exploration": 0, "exploitation": 0, "weighted": 0}
+        helpers = {
+            "exploration": "_sample_from_island_random",
+            "exploitation": "_sample_from_archive_for_island",
+            "weighted": "_sample_from_island_weighted",
+        }
+        spies = {
+            mode: patch.object(self.db, name, wraps=getattr(self.db, name))
+            for mode, name in helpers.items()
+        }
+        mocks = {mode: spy.start() for mode, spy in spies.items()}
+        try:
+            with patch("openevolve.database.random.random", side_effect=draws):
+                for _ in range(len(draws)):
+                    parent, _ = self.db.sample_from_island(island_id=0)
+                    self.assertTrue(parent.id.startswith("island0_"))
+        finally:
+            for spy in spies.values():
+                spy.stop()
+        for mode, mock in mocks.items():
+            counts[mode] = mock.call_count
+        return counts
+
+    def test_mode_boundaries_follow_configured_ratios(self):
+        """Each draw lands in the mode its ratio band names (0.3 / 0.4 / 0.3)."""
+        cases = [
+            (0.0, "exploration"),
+            (0.2999, "exploration"),
+            (0.3, "exploitation"),
+            (0.6999, "exploitation"),
+            (0.7, "weighted"),
+            (0.9999, "weighted"),
+        ]
+        for draw, mode in cases:
+            with self.subTest(draw=draw):
+                counts = self._count_modes([draw])
+                self.assertEqual(counts[mode], 1, counts)
+                self.assertEqual(sum(counts.values()), 1, counts)
+
     def test_exploration_exploitation_random_ratios(self):
-        """Test that sample_from_island respects exploration/exploitation/random ratios"""
-        # Set random seed for reproducibility
-        random.seed(42)
-
-        # Sample many times and track which mode was used
+        """Over many seeded draws, modes are used in the configured proportions."""
         num_samples = 1000
-        exploration_count = 0
-        exploitation_count = 0
-        weighted_count = 0
+        rng = random.Random(42)
+        draws = [rng.random() for _ in range(num_samples)]
+        counts = self._count_modes(draws)
 
-        for _ in range(num_samples):
-            # Set seed and get rand_val that will be used
-            # We need to track what the internal rand_val would be
-            rand_val = random.random()
+        # Every sample used exactly one of the three helpers
+        self.assertEqual(sum(counts.values()), num_samples)
 
-            # Reset seed to get same rand_val in sample_from_island
-            random.seed(random.getstate()[1][0])  # Use current state
+        # The draws are fixed, so the counts match the bands exactly
+        expected = {
+            "exploration": sum(d < 0.3 for d in draws),
+            "exploitation": sum(0.3 <= d < 0.7 for d in draws),
+            "weighted": sum(d >= 0.7 for d in draws),
+        }
+        self.assertEqual(counts, expected)
 
-            parent, inspirations = self.db.sample_from_island(island_id=0)
-
-            # Determine which mode should have been used based on rand_val
-            if rand_val < self.db.config.exploration_ratio:
-                exploration_count += 1
-            elif rand_val < self.db.config.exploration_ratio + self.db.config.exploitation_ratio:
-                exploitation_count += 1
-            else:
-                weighted_count += 1
-
-        # Check that counts are within reasonable bounds (allowing 10% variance)
-        expected_exploration = num_samples * self.db.config.exploration_ratio
-        expected_exploitation = num_samples * self.db.config.exploitation_ratio
-        expected_weighted = num_samples * (1 - self.db.config.exploration_ratio - self.db.config.exploitation_ratio)
-
-        # Allow 15% tolerance for statistical variance
+        # And those proportions are close to the configured ratios
         tolerance = 0.15
-
-        self.assertGreater(exploration_count, expected_exploration * (1 - tolerance))
-        self.assertLess(exploration_count, expected_exploration * (1 + tolerance))
-
-        self.assertGreater(exploitation_count, expected_exploitation * (1 - tolerance))
-        self.assertLess(exploitation_count, expected_exploitation * (1 + tolerance))
-
-        self.assertGreater(weighted_count, expected_weighted * (1 - tolerance))
-        self.assertLess(weighted_count, expected_weighted * (1 + tolerance))
+        for mode, ratio in (("exploration", 0.3), ("exploitation", 0.4), ("weighted", 0.3)):
+            target = num_samples * ratio
+            self.assertGreater(counts[mode], target * (1 - tolerance), mode)
+            self.assertLess(counts[mode], target * (1 + tolerance), mode)
 
     def test_sample_from_island_returns_from_correct_island(self):
         """Test that sampled parent is actually from the requested island"""
@@ -173,6 +199,7 @@ class TestSampleFromIslandRatios(unittest.TestCase):
 
         # Count occurrences
         from collections import Counter
+
         counts = Counter(sampled_ids)
 
         # In exploration mode (uniform random), all programs should have similar counts
