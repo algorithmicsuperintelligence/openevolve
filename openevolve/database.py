@@ -2741,14 +2741,33 @@ class ProgramDatabase:
         self.diversity_reference_set = []
         logger.debug("Diversity cache invalidated")
 
+    @staticmethod
+    def _is_finite_feature_value(value: Any) -> bool:
+        """True for a finite real number (int, float or numpy scalar), False for bool,
+        NaN, +/-inf and non-numbers."""
+        if isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(value)
+        except (TypeError, ValueError):
+            return False
+
     def _update_feature_stats(self, feature_name: str, value: float) -> None:
         """
         Update statistics for a feature dimension
+
+        Non-finite values (NaN, +/-inf, e.g. a NaN combined_score mapped to -inf
+        by get_fitness_score) are not recorded: one of them in min/max would make
+        min-max scaling return NaN for every later value, collapsing them all
+        into bin 0 (#673). Such values are still placed at the ends of the
+        dimension by _scale_feature_value.
 
         Args:
             feature_name: Name of the feature dimension
             value: New value to incorporate into stats
         """
+        if not self._is_finite_feature_value(value):
+            return
         if feature_name not in self.feature_stats:
             self.feature_stats[feature_name] = {
                 "min": value,
@@ -2780,6 +2799,10 @@ class ProgramDatabase:
         Returns:
             Scaled value in range [0, 1]
         """
+        if not self._is_finite_feature_value(value):
+            # +inf sorts to the top of the dimension; -inf, NaN and non-numbers to the bottom
+            return 1.0 if value == math.inf else 0.0
+
         if feature_name not in self.feature_stats:
             # No stats yet, return normalized by a reasonable default
             return min(1.0, max(0.0, value))
@@ -2814,6 +2837,8 @@ class ProgramDatabase:
 
     def _scale_feature_value_minmax(self, feature_name: str, value: float) -> float:
         """Helper for min-max scaling"""
+        if not self._is_finite_feature_value(value):
+            return 1.0 if value == math.inf else 0.0
         if feature_name not in self.feature_stats:
             return min(1.0, max(0.0, value))
 
@@ -2875,11 +2900,27 @@ class ProgramDatabase:
         deserialized = {}
         for feature_name, stats in stats_dict.items():
             if isinstance(stats, dict):
-                # Ensure proper structure and types
+                # Ensure proper structure and types. Checkpoints written before #673
+                # could hold non-finite min/max/values; drop those so a resumed run
+                # does not keep collapsing every program into bin 0.
+                values = [
+                    v for v in stats.get("values", []) or [] if self._is_finite_feature_value(v)
+                ]
+                min_val = stats.get("min", 0.0)
+                max_val = stats.get("max", 1.0)
+                if not self._is_finite_feature_value(min_val):
+                    min_val = min(values) if values else None
+                if not self._is_finite_feature_value(max_val):
+                    max_val = max(values) if values else None
+                if min_val is None or max_val is None:
+                    logger.warning(
+                        f"Dropping feature_stats for '{feature_name}': no finite values to restore"
+                    )
+                    continue
                 deserialized_stats = {
-                    "min": float(stats.get("min", 0.0)),
-                    "max": float(stats.get("max", 1.0)),
-                    "values": list(stats.get("values", [])),
+                    "min": float(min_val),
+                    "max": float(max_val),
+                    "values": values,
                 }
                 deserialized[feature_name] = deserialized_stats
             else:
