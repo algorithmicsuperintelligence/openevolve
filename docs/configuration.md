@@ -330,7 +330,8 @@ if __name__ == "__main__":  # required: spawned workers import this module
 Other optional hooks are `admit(state, candidate, island) -> bool`,
 `archive(state, candidate) -> ArchiveDecision`,
 `evict(state, count, protected_ids) -> sequence of program IDs`,
-`migration_due(state) -> bool`, and `migrate(state) -> sequence of MigrationMove`.
+`migration_due(state) -> bool`, `migrate(state) -> sequence of MigrationMove`,
+and `select_parent(state, island) -> program ID`.
 `state` is a detached `PopulationSnapshot` of programs, island memberships, cell owners,
 the archive, population limits, and migration generations. Unspecified hooks retain
 the existing rules. `ProgramDatabase` validates decisions and applies all changes;
@@ -379,6 +380,91 @@ programs with both metrics finite, the hook keeps the lowest latency at each
 accuracy only if it beats all higher-accuracy programs. Equal pairs use the
 smallest program ID. One slot gets the most accurate program. Two slots keep
 both extremes, and larger budgets sample evenly by rank along the frontier.
+
+### Epsilon-lexicase parent selection
+
+Parent selection can use epsilon-lexicase selection (La Cava et al.,
+[arXiv:1905.13266](https://arxiv.org/abs/1905.13266)) instead of the default
+sampler (uniform-random island exploration, archive-elite exploitation, and
+fitness-weighted draws). Cases are shuffled with an isolated
+RNG and candidates are filtered case by case: a candidate passes when its
+error is within epsilon of the best error among the survivors, so
+specialists on hard cases can become parents even with a mediocre aggregate
+score. Enable it in YAML by listing the training-case metrics explicitly:
+
+```yaml
+database:
+  lexicase_selection:
+    cases:
+      - {metric: case_0_error, direction: min}
+      - {metric: case_1_error, direction: min}
+      - {metric: throughput, direction: max}
+    epsilon_mode: mad   # "mad" (automatic) or "fixed"
+    epsilon: 0.05       # used only with epsilon_mode: fixed
+    seed: 42            # optional; falls back to database.random_seed
+```
+
+`direction` is required (`min` or `max`; max metrics are sign-flipped into
+errors). `epsilon_mode: mad` recomputes epsilon per case as the median
+absolute deviation of the surviving candidates' finite errors (the paper's
+dynamic automatic-epsilon variant); `fixed` applies one epsilon in raw
+metric units. Only the listed metrics are ever read — `combined_score`,
+holdout metrics, and feature dimensions never enter selection implicitly.
+Without the `lexicase_selection` block, the default sampler and its random
+sequence are unchanged.
+
+Selection runs in the controller process before each iteration is submitted
+(both `sample()` and the parallel `sample_from_island()` path), only among
+programs of the requested island. Missing, boolean, non-numeric, NaN, or
+infinite values count as worst and are filtered out on informative cases; a
+case with no finite values among survivors is skipped; when no case can
+discriminate, the parent is drawn uniformly from the island. Ties pass the
+filter and are broken uniformly with the isolated RNG.
+
+Fallback convention: an island with no usable programs — empty, or every
+reference stale — falls back to the default global sampling rules
+(exploration/exploitation/weighted) **without** custom parent selection, so
+neither the hook nor the built-in selector ever picks a parent from a
+different island. The `select_parent` hook is never invoked with an empty
+candidate set. With the feature disabled, the empty-island fallback and its
+random sequence are exactly the legacy behavior.
+
+Numeric semantics: integer metric values are kept exact, and a case whose
+finite errors include any integer is compared with exact rational arithmetic
+(no float64 rounding or overflow, even for values such as `10**400`). In fixed
+mode, integer `epsilon` is kept exact: when it cannot be represented
+exactly in float64 (e.g. `2**53+3`), the threshold comparison uses rational
+arithmetic rather than a rounded float, so a worse candidate is not wrongly
+kept. MAD ignores the configured epsilon entirely during selection.
+Float-only MAD cases use float arithmetic with an overflow-safe median
+midpoint; a threshold that overflows to infinity keeps all finite-error
+candidates.
+The selector's RNG state is saved in checkpoints and validated on load:
+version must be 3, the internal vector must have 625 unsigned 32-bit integer
+words, the 624-word state vector and the trailing cursor are checked
+**separately** (an all-zero vector is rejected even when the cursor is
+non-zero, and the cursor must lie in `[0, 624]`), and `gauss_next` must be a
+finite float or null (NaN/inf are rejected). Invalid state layouts raise
+`ValueError`; old checkpoints without the state load fine. Resuming with the
+same configuration continues the selection sequence.
+Fixed epsilon is in raw metric units — prefer `mad` when metric scales differ
+widely.
+
+`lexicase_selection` is the last field of `DatabaseConfig`, so existing
+positional `DatabaseConfig(...)` calls keep their original field meanings.
+
+For custom logic, `PopulationStrategy(select_parent=...)` overrides the
+built-in selector. The hook receives the detached `PopulationSnapshot` and
+the requested island index and must return one existing program ID from that
+island; invalid returns raise `ValueError`. Like `select_inspirations`, it
+runs against a full population snapshot (a deepcopy of the population per
+call), so prefer the config-driven selector — which reads only the listed
+case metrics and copies nothing — for large populations.
+See `examples/lexicase_parent_selection/` for a runnable example, including
+an offline demo and the full paired-seed experiment harness. The example
+keeps holdout metrics out of the search entirely: its evaluator returns
+training metrics only, and holdout cases are scored separately after the run
+(`evaluate_holdout`), never feeding prompts, selection, or stopping.
 
 ## Artifacts
 

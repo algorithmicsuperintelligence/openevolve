@@ -1,0 +1,60 @@
+# Epsilon-lexicase parent selection example.
+# Run with a real LLM:
+#   python openevolve-run.py examples/lexicase_parent_selection/initial_program.py \
+#     examples/lexicase_parent_selection/evaluator.py \
+#     --config examples/lexicase_parent_selection/config.yaml --iterations 200
+# Or without any API key:
+#   python examples/lexicase_parent_selection/offline_demo.py
+
+max_iterations: 200
+checkpoint_interval: 50
+
+llm:
+  primary_model: "gemini-2.5-flash-lite"
+  primary_model_weight: 0.8
+  secondary_model: "gemini-2.5-flash"
+  secondary_model_weight: 0.2
+  api_base: "https://generativelanguage.googleapis.com/v1beta/openai/"
+  temperature: 0.7
+  max_tokens: 4000
+  timeout: 120
+
+prompt:
+  system_message: "You are an expert programmer. Improve the parameter vector W so that every training case error (case_00 .. case_11) shrinks. The hard cases case_08 .. case_11 have large coefficients and dominate the aggregate score; do not neglect the easy cases. Keep W a list of six finite floats inside the EVOLVE-BLOCK."
+  num_inspirations: 3
+
+database:
+  population_size: 60
+  archive_size: 15
+  num_islands: 3
+  random_seed: 42
+
+  # Opt-in epsilon-lexicase parent selection. Only the listed case metrics
+  # are read; holdout_* metrics and combined_score never enter selection.
+  lexicase_selection:
+    cases:
+      - {metric: case_00, direction: min}
+      - {metric: case_01, direction: min}
+      - {metric: case_02, direction: min}
+      - {metric: case_03, direction: min}
+      - {metric: case_04, direction: min}
+      - {metric: case_05, direction: min}
+      - {metric: case_06, direction: min}
+      - {metric: case_07, direction: min}
+      - {metric: case_08, direction: min}
+      - {metric: case_09, direction: min}
+      - {metric: case_10, direction: min}
+      - {metric: case_11, direction: min}
+    # "mad": per-case epsilon = median absolute deviation of the surviving
+    # candidates' errors (automatic epsilon, arXiv:1905.13266).
+    # "fixed": one epsilon in raw metric units, e.g. epsilon: 0.5.
+    epsilon_mode: mad
+    seed: 42
+
+evaluator:
+  timeout: 30
+  cascade_evaluation: false
+  parallel_evaluations: 2
+
+diff_based_evolution: true
+max_code_length: 4000

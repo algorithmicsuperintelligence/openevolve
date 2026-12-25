@@ -58,6 +58,8 @@ class PopulationStrategy:
     ``evict`` must return exactly the required number of eligible program IDs.
     ``select_inspirations`` returns up to the requested number of distinct
     non-parent IDs from the requested island, in prompt order.
+    ``select_parent`` returns one existing program ID from the requested
+    island, replacing the default exploration/exploitation/random sampler.
     ``migrate`` returns moves; the database copies programs and checks duplicates.
     """
 
@@ -72,6 +74,7 @@ class PopulationStrategy:
     select_inspirations: Optional[
         Callable[[PopulationSnapshot, ProgramState, int, int], Sequence[str]]
     ] = None
+    select_parent: Optional[Callable[[PopulationSnapshot, int], str]] = None
 
 
 def pareto_inspirations(*, maximize: str, minimize: str):

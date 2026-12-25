@@ -6,7 +6,7 @@ import logging
 import math
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
@@ -339,6 +339,84 @@ class PromptConfig:
 
 
 @dataclass
+class LexicaseCase:
+    """One training-case metric considered by epsilon-lexicase parent selection.
+
+    ``direction`` is required: "min" for error-like metrics, "max" for
+    reward-like metrics. Only explicitly listed metrics are ever read.
+    """
+
+    metric: str
+    direction: str
+
+    def __post_init__(self):
+        if not isinstance(self.metric, str) or not self.metric.strip():
+            raise ValueError(
+                "database.lexicase_selection.cases[].metric must be a non-empty, "
+                "non-whitespace string"
+            )
+        if self.direction not in ("min", "max"):
+            raise ValueError(
+                "database.lexicase_selection.cases[].direction must be 'min' or 'max', "
+                f"got {self.direction!r} for metric {self.metric!r}"
+            )
+
+
+@dataclass
+class LexicaseSelectionConfig:
+    """Opt-in epsilon-lexicase parent selection (arXiv:1905.13266).
+
+    ``epsilon_mode``: "mad" recomputes epsilon per case as the median absolute
+    deviation of the surviving candidates' errors (the paper's dynamic
+    variant); "fixed" uses ``epsilon`` in raw metric units on every case.
+    ``seed`` seeds an isolated RNG; when null it falls back to
+    ``database.random_seed``.
+    """
+
+    cases: List[LexicaseCase] = field(default_factory=list)
+    epsilon_mode: str = "mad"
+    epsilon: float = 0.0
+    seed: Optional[int] = None
+
+    def __post_init__(self):
+        if not self.cases:
+            raise ValueError("database.lexicase_selection.cases must list at least one metric")
+        seen = set()
+        for case in self.cases:
+            if not isinstance(case, LexicaseCase):
+                raise ValueError("database.lexicase_selection.cases entries must be mappings")
+            if case.metric in seen:
+                raise ValueError(
+                    f"database.lexicase_selection.cases lists metric {case.metric!r} twice"
+                )
+            seen.add(case.metric)
+        if self.epsilon_mode not in ("fixed", "mad"):
+            raise ValueError(
+                f"database.lexicase_selection.epsilon_mode must be 'fixed' or 'mad', "
+                f"got {self.epsilon_mode!r}"
+            )
+        if isinstance(self.epsilon, bool) or not isinstance(self.epsilon, (int, float)):
+            raise ValueError(
+                "database.lexicase_selection.epsilon must be a finite non-negative number"
+            )
+        try:
+            epsilon_float = float(self.epsilon)
+        except OverflowError:
+            raise ValueError(
+                "database.lexicase_selection.epsilon must be a finite non-negative number "
+                "representable as a float"
+            ) from None
+        if not math.isfinite(epsilon_float) or epsilon_float < 0:
+            raise ValueError(
+                "database.lexicase_selection.epsilon must be a finite non-negative number"
+            )
+        if self.seed is not None and (
+            isinstance(self.seed, bool) or not isinstance(self.seed, int)
+        ):
+            raise ValueError("database.lexicase_selection.seed must be an integer or null")
+
+
+@dataclass
 class DatabaseConfig:
     """Configuration for the program database"""
 
@@ -404,6 +482,11 @@ class DatabaseConfig:
     # falls back to the OPENAI_EMBEDDING_BASE_URL environment variable
     embedding_api_base: Optional[str] = None
     similarity_threshold: float = 0.99
+
+    # Opt-in epsilon-lexicase parent selection; null keeps the default sampler
+    # and its random sequence unchanged. Deliberately the LAST field so every
+    # existing positional DatabaseConfig(...) call keeps its original meaning.
+    lexicase_selection: Optional[LexicaseSelectionConfig] = None
 
     def validate_island_initial_programs(self) -> None:
         """Check island_initial_programs against num_islands and the island 0 rule"""
@@ -619,6 +702,29 @@ class Config:
                     "Invalid config key 'llm.model'. Use 'llm.primary_model' or the "
                     "'llm.models' array instead (see README configuration section)."
                 )
+
+        # dacite silently drops unknown keys; a typo inside the lexicase block
+        # would otherwise disable the intended behavior without any warning.
+        db_dict = config_dict.get("database")
+        if isinstance(db_dict, dict) and isinstance(db_dict.get("lexicase_selection"), dict):
+            lex_dict = db_dict["lexicase_selection"]
+            allowed = {f.name for f in fields(LexicaseSelectionConfig)}
+            unknown = set(lex_dict) - allowed
+            if unknown:
+                raise ValueError(
+                    "Unknown database.lexicase_selection keys: " + ", ".join(sorted(unknown))
+                )
+            case_allowed = {f.name for f in fields(LexicaseCase)}
+            cases = lex_dict.get("cases")
+            if isinstance(cases, list):
+                for entry in cases:
+                    if isinstance(entry, dict):
+                        unknown = set(entry) - case_allowed
+                        if unknown:
+                            raise ValueError(
+                                "Unknown database.lexicase_selection.cases keys: "
+                                + ", ".join(sorted(unknown))
+                            )
 
         config: Config = dacite.from_dict(
             data_class=cls,

@@ -254,7 +254,20 @@ def _worker_init(
 
     # Create other configs
     prompt_config = PromptConfig(**config_dict["prompt"])
-    database_config = DatabaseConfig(**config_dict["database"])
+    database_dict = dict(config_dict["database"])
+    # asdict() flattens the nested lexicase dataclasses; rebuild them so the
+    # worker config matches the controller's typed configuration.
+    lexicase_dict = database_dict.get("lexicase_selection")
+    if isinstance(lexicase_dict, dict):
+        from openevolve.config import LexicaseCase, LexicaseSelectionConfig
+
+        database_dict["lexicase_selection"] = LexicaseSelectionConfig(
+            **{
+                **lexicase_dict,
+                "cases": [LexicaseCase(**case) for case in lexicase_dict["cases"]],
+            }
+        )
+    database_config = DatabaseConfig(**database_dict)
     evaluator_config = EvaluatorConfig(**config_dict["evaluator"])
     evolution_trace_config = EvolutionTraceConfig(**config_dict["evolution_trace"])
 
