@@ -385,13 +385,21 @@ def load_traces(
                 if first_bytes.startswith(b"\x89HDF"):
                     format = "hdf5"
                 elif first_bytes.startswith(b"{"):
-                    # Could be JSON or JSONL, check for newlines
+                    # JSONL: every line is a complete JSON value. A JSON
+                    # export is indented, so its first line alone won't parse.
                     f.seek(0)
-                    content = f.read(1000)
-                    if b"\n{" in content or b"\n[" in content:
-                        format = "jsonl"
-                    else:
+                    first_line = f.readline()
+                    try:
+                        first = json.loads(first_line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         format = "json"
+                    else:
+                        only_line = not f.read(4096).strip()
+                        # A compact single-line JSON export still has "traces"
+                        if only_line and isinstance(first, dict) and "traces" in first:
+                            format = "json"
+                        else:
+                            format = "jsonl"
                 else:
                     format = "jsonl"  # Default assumption
 
