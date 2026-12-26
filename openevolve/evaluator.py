@@ -20,6 +20,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -156,6 +157,20 @@ def _cascade_metric_value(value: Union[bool, int, float]) -> Union[bool, int, fl
 logger = logging.getLogger(__name__)
 
 
+class EvaluationProcessError(RuntimeError):
+    """
+    An evaluation with evaluator.isolation 'process' failed
+
+    error_type is the name of the exception that evaluate() raised, or "crash", "memory_limit",
+    "unsupported_result" or "closed". Only what evaluate() raised is worth a retry.
+    """
+
+    def __init__(self, message: str, error_type: str, retry: bool = False):
+        super().__init__(message)
+        self.error_type = error_type
+        self.retry = retry
+
+
 class Evaluator:
     """
     Evaluates programs and assigns scores
@@ -191,6 +206,7 @@ class Evaluator:
         self._stage_evaluator_kwargs: Dict[str, Dict[str, Any]] = {}
         self.evaluation_module: Any = None
         self._evaluation_module_stat: Optional[Tuple[int, int]] = None
+        self._processes: Any = None  # EvaluationProcesses with isolation "process"
 
         # Create a task pool for parallel evaluation
         self.task_pool = TaskPool(max_concurrency=config.parallel_evaluations)
@@ -226,6 +242,9 @@ class Evaluator:
             asyncio.TimeoutError: If the function exceeds the timeout
         """
         loop = asyncio.get_running_loop()
+        if self.config.isolation == "process":
+            # The call stops its process after the timeout, so it always returns
+            return await loop.run_in_executor(self._executor, func, *args)
         try:
             return await asyncio.wait_for(
                 loop.run_in_executor(self._executor, func, *args), timeout=self.config.timeout
@@ -243,6 +262,10 @@ class Evaluator:
         """Load the evaluation function from the evaluation file"""
         if not os.path.exists(self.evaluation_file):
             raise ValueError(f"Evaluation file {self.evaluation_file} not found")
+
+        if self.config.isolation == "process":
+            self._load_in_process()
+            return
 
         try:
             # Add the evaluation file's directory to Python path so it can import local modules
@@ -288,6 +311,32 @@ class Evaluator:
         except Exception as e:
             logger.error(f"Error loading evaluation function: {str(e)}")
             raise
+
+    def _load_in_process(self) -> None:
+        """Load the evaluation file in a process, which also checks evaluator_args"""
+        from openevolve.evaluation_process import EvaluationProcesses
+
+        try:
+            if self._processes is None:
+                self._processes = EvaluationProcesses(self.config, self.evaluation_file)
+            stat_result = os.stat(self.evaluation_file)
+            functions = {
+                name: functools.partial(self._processes.call, name)
+                for name in self._processes.load()
+            }
+        except Exception as e:
+            logger.error(f"Error loading evaluation function: {str(e)}")
+            raise
+
+        self.evaluation_module = SimpleNamespace(**functions)
+        self._evaluation_module_stat = (stat_result.st_mtime_ns, stat_result.st_size)
+        self.evaluate_function = functions["evaluate"]
+        self._validate_cascade_configuration(self.evaluation_module)
+
+    def close(self) -> None:
+        """Stop the processes of config.isolation 'process'. A later evaluation starts a new one."""
+        if self._processes is not None:
+            self._processes.close()
 
     def _get_evaluation_module(self) -> Any:
         """Return the cached evaluation module, reloading only if the file changed on disk."""
@@ -680,6 +729,11 @@ class Evaluator:
                         "failure_stage": "evaluation",
                         "attempt": attempt + 1,
                     }
+
+                if isinstance(e, EvaluationProcessError) and not e.retry:
+                    if artifacts_enabled and program_id:
+                        self._pending_artifacts[program_id]["error_type"] = e.error_type
+                    break
 
                 # If this is not the last attempt, wait a bit before retrying
                 if attempt < self.config.max_retries:
@@ -1184,9 +1238,10 @@ class Evaluator:
         """
         import time
 
+        in_process = isinstance(error, EvaluationProcessError)
         return {
             "failure_stage": stage,
-            "error_type": type(error).__name__,
+            "error_type": error.error_type if in_process else type(error).__name__,
             "error_message": str(error),
             "timestamp": time.time(),
             "cascade_config": self.config.cascade_evaluation,

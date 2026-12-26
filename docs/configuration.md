@@ -170,6 +170,42 @@ evaluator through environment variables. (Note: custom top-level keys in
 `config.yaml` are dropped silently by the config parser — use
 `evaluator.evaluator_args` or the CLI flag instead.)
 
+## Stopping Programs That Crash, Hang, or Use Too Much Memory
+
+By default, `evaluate()` runs in a thread of a worker process. Python cannot stop a
+thread, so a program that never ends keeps running after `evaluator.timeout`. A program
+that crashes the interpreter takes the worker with it. To stop such programs, set:
+
+```yaml
+evaluator:
+  isolation: process      # default: none
+  timeout: 300
+  memory_limit_mb: 4096   # optional, works only with isolation: process
+```
+
+Each worker then keeps one evaluation process, which loads your evaluator file. A
+timeout, a crash, or too much memory ends that process with its children and fails only
+that program. The reason is recorded, and the next program gets a fresh process.
+
+- **This is not a sandbox.** Programs still have your files, your network, and your
+  environment, including API keys. For code that you do not trust, use a container.
+- `memory_limit_mb` counts the resident memory of the evaluation process and all its
+  children, measured about 20 times per second while a program is evaluated. A new child
+  counts after about a second. A program that allocates fast can pass the limit before it is
+  stopped. Memory that forked children share counts once for each child.
+- A program that ends a process in which others ran before runs once more in a fresh
+  process, because an earlier program can be the cause. Both runs share one `timeout`.
+- Processes get SIGTERM, and SIGKILL 5 seconds later. `atexit` functions do not run then. To
+  remove containers or files after a timeout, handle SIGTERM in your evaluator or in the
+  child process that owns them, and end the handler with `os._exit()`. Windows has no
+  SIGTERM, so there the processes end at once.
+- A process can survive when the one that started it ended before, for example in a crash.
+  On Linux and macOS this happens only to a process in a session of its own.
+- Metrics must be numbers, strings, `None`, NumPy values, or lists and dicts of these.
+  Artifacts of other types are stored as `str(value)`.
+- Module-level state of the evaluator lasts from one program to the next. For a fresh
+  process per program, also set the top-level `max_tasks_per_child: 1` (Python 3.11 or later).
+
 ## Evaluation and Prompt Feedback
 
 - `evaluator.cascade_evaluation` selects the evaluation path. With a cascade,

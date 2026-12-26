@@ -516,9 +516,10 @@ class EvaluatorConfig:
     timeout: int = 300  # Maximum evaluation time in seconds
     max_retries: int = 3
 
-    # Resource limits for evaluation
-    # Note: resource limits not implemented
+    # Limit for the memory of one evaluation with all its child processes. Works only with
+    # isolation "process"
     memory_limit_mb: Optional[int] = None
+    # Note: cpu_limit not implemented
     cpu_limit: Optional[float] = None
 
     # Evaluation strategies
@@ -555,7 +556,23 @@ class EvaluatorConfig:
     # their meaning.
     result_timeout: Optional[float] = None
 
+    # "none": evaluate() runs in a thread of the worker, which cannot be stopped. "process": it
+    # runs in a process that a crash, a timeout or too much memory ends without the worker. No
+    # sandbox: programs still have your files, network and API keys.
+    isolation: str = "none"
+
     def __post_init__(self):
+        if self.isolation not in ("none", "process"):
+            raise ValueError(
+                f"evaluator.isolation must be 'none' or 'process', got {self.isolation!r}"
+            )
+        limit = self.memory_limit_mb
+        if self.isolation == "process" and limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ValueError(
+                    f"evaluator.memory_limit_mb must be a positive integer or null, got {limit!r}"
+                )
+
         if self.result_timeout is not None:
             validate_result_timeout(self.result_timeout)
 

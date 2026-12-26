@@ -163,7 +163,12 @@ evaluator:
   timeout: 300                        # Maximum evaluation time in seconds
   max_retries: 3                      # Maximum number of retries for evaluation
 
-  # Note: resource limits (memory_limit_mb, cpu_limit) are not yet implemented
+  # "none" runs evaluate() in a thread of the worker, which cannot be stopped. "process" runs it
+  # in a process of its own, so a crash, a timeout or too much memory does not hit the worker.
+  # This is not a sandbox: programs still have your files, network and API keys.
+  isolation: "none"                   # Options: "none", "process"
+  memory_limit_mb: null               # For an evaluation and its children, only with "process"
+  # Note: cpu_limit is not yet implemented
 
   # Evaluation strategies
   cascade_evaluation: true            # Use cascade evaluation to filter bad solutions early
