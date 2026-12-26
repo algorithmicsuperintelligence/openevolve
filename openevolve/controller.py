@@ -198,6 +198,10 @@ class OpenEvolve:
             suffix=Path(self.initial_program_path).suffix,
         )
         self.evaluation_file = evaluation_file
+        if self.config.evaluator.memory_limit_mb and self.config.evaluator.isolation == "none":
+            logger.warning(
+                "evaluator.memory_limit_mb has no effect without evaluator.isolation: process"
+            )
 
         logger.info(f"Initialized OpenEvolve with {initial_program_path}")
 
@@ -477,6 +481,10 @@ class OpenEvolve:
                 f"Skipping initial program addition (resuming from iteration {start_iteration} "
                 f"with {len(self.database.programs)} existing programs)"
             )
+
+        if self.config.evaluator.isolation == "process":
+            # From here on the workers evaluate, each with a process of its own
+            self.evaluator.close()
 
         # Initialize improved parallel processing
         try:

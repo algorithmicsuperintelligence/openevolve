@@ -12,6 +12,7 @@ import signal
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
 from numbers import Integral
 from pathlib import Path
@@ -811,13 +812,27 @@ def _wait_for_processes(processes: tuple[mp.Process, ...], timeout: float) -> li
     return alive
 
 
-def _terminate_process_pool(executor: ProcessPoolExecutor) -> None:
+def _terminate_process_pool(executor: ProcessPoolExecutor, with_children: bool = False) -> None:
     """Cancel queued work and ensure all process-pool workers have exited."""
     # Python < 3.14 has no public force-shutdown API. Capture only this
     # executor's workers before shutdown clears its private process mapping.
     process_map = getattr(executor, "_processes", None) or {}
     processes = tuple(process_map.copy().values())
     terminate_workers = getattr(executor, "terminate_workers", None)
+
+    if with_children:
+        import psutil
+
+        from openevolve.evaluation_process import end_processes
+
+        # Before the rest, or the pool replaces a worker that ends in the meantime
+        executor.shutdown(wait=False, cancel_futures=True)
+        workers = []
+        for process in processes:
+            with suppress(psutil.NoSuchProcess):
+                if process.is_alive():
+                    workers.append(psutil.Process(process.pid))
+        end_processes(*workers)
 
     if callable(terminate_workers):
         terminate_workers()
@@ -1024,7 +1039,8 @@ class ProcessParallelController:
         executor = self.executor
         self.executor = None
         if executor:
-            _terminate_process_pool(executor)
+            isolated = self.config.evaluator.isolation == "process"
+            _terminate_process_pool(executor, with_children=isolated)
 
         logger.info("Stopped process pool")
 
