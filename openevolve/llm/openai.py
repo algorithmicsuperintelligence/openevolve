@@ -169,6 +169,7 @@ class OpenAILLM(LLMInterface):
                 "model": self.model,
                 "messages": formatted_messages,
                 "max_tokens": kwargs.get("max_tokens", self.max_tokens),
+                "stream": False,  # Explicitly request non-streaming responses to avoid SSE issues
             }
             temperature = kwargs.get("temperature", self.temperature)
             if temperature is not None:
