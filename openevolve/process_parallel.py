@@ -24,6 +24,7 @@ from openevolve.llm.ensemble import add_usage, take_usage
 from openevolve.selection import IslandSelectionContext, IslandSelector, IslandState
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
+    fits_in_float,
     get_fitness_score,
     is_failed_evaluation,
     safe_numeric_average,
@@ -859,8 +860,9 @@ def meets_target_score(metrics: Dict[str, Any], target_score: Optional[float]) -
     return (
         isinstance(score, (int, float))
         and not isinstance(score, bool)
-        and math.isfinite(float(score))
-        and float(score) >= target_score
+        # An int can be too large for float(), but it still compares exactly.
+        and abs(score) < math.inf
+        and score >= target_score
     )
 
 
@@ -1532,12 +1534,7 @@ class ProcessParallelController:
                             # Verify score is numeric: exclude boolean flags and non-finite
                             # values from improvement calculations to prevent corrupted
                             # convergence tracking.
-                            if (
-                                current_score is not None
-                                and isinstance(current_score, (int, float))
-                                and not isinstance(current_score, bool)
-                                and math.isfinite(current_score)
-                            ):
+                            if fits_in_float(current_score) and math.isfinite(current_score):
                                 # Check for improvement
                                 if self.config.early_stopping_patience > 0:
                                     improvement = current_score - best_score
