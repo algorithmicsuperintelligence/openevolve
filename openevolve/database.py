@@ -2422,6 +2422,9 @@ class ProgramDatabase:
             )
             return
 
+        # Adding the copy can evict the source. Read its feedback before admission,
+        # then store it under the new ID so re-evaluation can't overwrite either copy.
+        feedback = self.get_artifacts(program_id)
         migrant_copy = Program(
             id=str(uuid.uuid4()),
             code=migrant.code,
@@ -2433,6 +2436,10 @@ class ProgramDatabase:
             metadata={**migrant.metadata, "island": target_island, "migrant": True},
         )
         if self.add(migrant_copy, target_island=target_island) is not None:
+            if feedback:
+                self.store_artifacts(migrant_copy.id, feedback)
+                if self.config.db_path:
+                    self._save_program(migrant_copy)
             logger.info("Program %s migrated to island %d", migrant_copy.id[:8], target_island)
 
     def _validate_migration_results(self) -> None:
