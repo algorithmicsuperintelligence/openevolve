@@ -368,8 +368,9 @@ class OpenAILLM(LLMInterface):
         status = getattr(response, "status", None)
         incomplete_details = getattr(response, "incomplete_details", None)
         incomplete_reason = getattr(incomplete_details, "reason", None)
+        reached_output_limit = status == "incomplete" and incomplete_reason == "max_output_tokens"
         finish_reason = "stop" if status in (None, "completed") else str(status)
-        if status == "incomplete" and incomplete_reason == "max_output_tokens":
+        if reached_output_limit:
             finish_reason = "length"
 
         logger.debug(f"API parameters: {response_params}")
@@ -403,6 +404,8 @@ class OpenAILLM(LLMInterface):
             self.last_usage = None
             logger.info(f"LLM Token Usage ({self.model}): usage info not returned by API")
 
+        if status not in (None, "completed") and not reached_output_limit:
+            raise ValueError(f"Responses API did not complete generation (status={status})")
         if not content:
             raise ValueError("Responses API returned no text content")
         return content
