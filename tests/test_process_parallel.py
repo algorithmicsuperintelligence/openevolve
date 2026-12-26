@@ -5,7 +5,9 @@ Tests for process-based parallel controller
 import asyncio
 import os
 from pathlib import Path
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch, MagicMock
 import time
@@ -100,6 +102,25 @@ def evaluate(program_path):
         # Stop controller
         controller.stop()
         self.assertIsNone(controller.executor)
+        self.assertTrue(controller.shutdown_event.is_set())
+
+    def test_shutdown_can_be_requested_during_a_check(self):
+        """A signal handler can run while the same thread is inside is_set()"""
+        controller = ProcessParallelController(self.config, self.eval_file, self.database)
+
+        def interrupt(frame, event, arg):
+            controller.request_shutdown()
+            return interrupt
+
+        def check():
+            sys.settrace(interrupt)
+            controller.shutdown_event.is_set()
+            sys.settrace(None)
+
+        thread = threading.Thread(target=check, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
         self.assertTrue(controller.shutdown_event.is_set())
 
     def test_controller_stop_terminates_running_workers(self):

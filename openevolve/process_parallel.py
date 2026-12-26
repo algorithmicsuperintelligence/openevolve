@@ -9,6 +9,7 @@ import multiprocessing as mp
 import pickle
 import random
 import signal
+import threading
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -923,7 +924,8 @@ class ProcessParallelController:
         self.run_id = run_id
 
         self.executor: Optional[ProcessPoolExecutor] = None
-        self.shutdown_event = mp.Event()
+        # Not mp.Event(): its set() in a signal handler waits forever for an interrupted is_set()
+        self.shutdown_event = threading.Event()
         self.early_stopping_triggered = False
 
         # Per-run outcome counters, reset by run_evolution (issue #288)
