@@ -219,6 +219,9 @@ class Evaluator:
             return await asyncio.wait_for(
                 loop.run_in_executor(self._executor, func, *args), timeout=self.config.timeout
             )
+        except SystemExit as e:
+            # sys.exit() in the evaluated program must not end the run
+            raise RuntimeError(f"Evaluation raised {e!r}") from e
         except asyncio.TimeoutError:
             stuck_executor = self._executor
             self._executor = self._new_executor()
