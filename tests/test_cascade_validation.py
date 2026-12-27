@@ -205,6 +205,45 @@ def evaluate(program_path):
         self.assertEqual(result["score"], 0.7)
         self.assertEqual(result["performance"], 0.85)
 
+    async def test_missing_stage1_retries_evaluate(self):
+        """An evaluator without stages is retried when cascade evaluation is on"""
+        evaluator_content = """
+calls = []
+
+def evaluate(program_path):
+    calls.append(program_path)
+    if len(calls) == 1:
+        raise ConnectionError("dataset server busy")
+    return {"combined_score": 0.8}
+"""
+        evaluator_path = self._create_evaluator_file("flaky.py", evaluator_content)
+        self.config.evaluator.cascade_evaluation = True
+        self.config.evaluator.max_retries = 1
+        evaluator = Evaluator(self.config.evaluator, evaluator_path)
+
+        metrics = await evaluator.evaluate_program("x = 1", "program")
+
+        self.assertEqual(metrics, {"combined_score": 0.8})
+
+    async def test_missing_stage1_reports_timeout(self):
+        """An evaluator without stages reports a timeout as one when cascade evaluation is on"""
+        evaluator_content = """
+import time
+
+def evaluate(program_path):
+    time.sleep(3)
+    return {"combined_score": 0.8}
+"""
+        evaluator_path = self._create_evaluator_file("slow.py", evaluator_content)
+        self.config.evaluator.cascade_evaluation = True
+        self.config.evaluator.timeout = 1
+        evaluator = Evaluator(self.config.evaluator, evaluator_path)
+
+        metrics = await evaluator.evaluate_program("x = 1", "program")
+
+        self.assertEqual(metrics, {"error": 0.0, "timeout": True})
+        self.assertEqual(evaluator.get_pending_artifacts("program")["error_type"], "timeout")
+
     def test_cascade_validation_with_class_based_evaluator(self):
         """Test cascade validation with class-based evaluator"""
         # Create class-based evaluator with all stages

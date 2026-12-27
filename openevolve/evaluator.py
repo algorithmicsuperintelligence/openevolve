@@ -924,13 +924,15 @@ class Evaluator:
         """
         try:
             module = self._get_evaluation_module()
-            if module is None:
-                return await self._direct_evaluate(program_path)
+        except Exception as e:
+            return self._cascade_setup_failure(e)
 
-            # Check if cascade functions exist
-            if not hasattr(module, "evaluate_stage1"):
-                return await self._direct_evaluate(program_path)
+        # Without a first stage there is no cascade. Errors and timeouts of evaluate()
+        # must reach evaluate_program(), which retries or reports them.
+        if module is None or not hasattr(module, "evaluate_stage1"):
+            return await self._direct_evaluate(program_path)
 
+        try:
             # Run first stage with timeout
             try:
                 stage1_callable = self._invoke_stage_callable(module, "evaluate_stage1")
@@ -1058,17 +1060,21 @@ class Evaluator:
             )
 
         except Exception as e:
-            logger.error(f"Error in cascade evaluation: {str(e)}")
-            # Return proper cascade failure result with enhanced context
-            error_context = self._create_cascade_error_context("cascade_setup", e)
-            return EvaluationResult(
-                metrics={"stage1_passed": 0.0, "error": 0.0},
-                artifacts={
-                    "stderr": str(e),
-                    "traceback": traceback.format_exc(),
-                    **error_context,
-                },
-            )
+            return self._cascade_setup_failure(e)
+
+    def _cascade_setup_failure(self, error: Exception) -> EvaluationResult:
+        """Result for an error outside the cascade stages, to be called while handling it"""
+        logger.error(f"Error in cascade evaluation: {str(error)}")
+        # Return proper cascade failure result with enhanced context
+        error_context = self._create_cascade_error_context("cascade_setup", error)
+        return EvaluationResult(
+            metrics={"stage1_passed": 0.0, "error": 0.0},
+            artifacts={
+                "stderr": str(error),
+                "traceback": traceback.format_exc(),
+                **error_context,
+            },
+        )
 
     def _llm_score_bounds(self) -> Optional[Tuple[float, float]]:
         """Range a judge score must fall in to count, or None for no check.
