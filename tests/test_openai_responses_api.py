@@ -118,6 +118,32 @@ class TestResponsesAPI(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no text content"):
             asyncio.run(llm._call_api({"model": "responses-test-model", "messages": []}))
 
+    def test_non_successful_response_cannot_supply_candidate_text(self):
+        for status, reason in (
+            ("failed", None),
+            ("cancelled", None),
+            ("in_progress", None),
+            ("incomplete", "content_filter"),
+        ):
+            with self.subTest(status=status, reason=reason):
+                llm = _make_llm()
+                llm.client.responses.create = AsyncMock(
+                    return_value=_response("unusable text", status, reason)
+                )
+
+                with self.assertRaisesRegex(ValueError, f"status={status}"):
+                    asyncio.run(llm.generate("Suggest a candidate"))
+
+    def test_retry_uses_text_from_the_completed_response(self):
+        llm = _make_llm(retries=1)
+        llm.client.responses.create = AsyncMock(
+            side_effect=[_response("unusable text", "failed"), _response("completed text")]
+        )
+
+        self.assertEqual(asyncio.run(llm.generate("Suggest a candidate")), "completed text")
+        self.assertEqual(llm.client.responses.create.await_count, 2)
+        self.assertEqual(llm.last_usage["finish_reason"], "stop")
+
     def test_seed_is_not_sent_to_unsupported_responses_endpoint(self):
         llm = _make_llm(random_seed=42)
         llm.client.responses.create = AsyncMock(return_value=_response())
