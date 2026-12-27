@@ -617,7 +617,7 @@ def _run_iteration(
 
             if _worker_config.prompt.programs_as_changes_description:
                 try:
-                    code_blocks, desc_blocks, _unmatched = split_diffs_by_target(
+                    code_blocks, desc_blocks, unmatched = split_diffs_by_target(
                         diff_blocks,
                         code_text=parent.code,
                         changes_description_text=parent_changes_desc,
@@ -638,6 +638,21 @@ def _run_iteration(
                 ):
                     return _reject(
                         error="changes_description was not updated or empty, program is discarded"
+                    )
+
+                # The new description must not claim a code change that was not made
+                if child_code == parent.code:
+                    error = "Diff did not change the parent program"
+                    if unmatched:
+                        error += (
+                            f" ({len(unmatched)} of {len(diff_blocks)} SEARCH block(s) matched "
+                            "neither the program nor its changes_description)"
+                        )
+                    return _reject(error=error)
+                if unmatched:
+                    logger.warning(
+                        f"Iteration {iteration}: {len(unmatched)} of {len(diff_blocks)} SEARCH "
+                        "block(s) matched neither the parent program nor its changes_description"
                     )
 
                 changes_summary = format_diff_summary(
