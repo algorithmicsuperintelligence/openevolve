@@ -903,6 +903,51 @@ class TestResultDeadlineEnforcement(unittest.TestCase):
         self.assertIn("timed out", controller.last_iteration_error)
         self.assertFalse(controller.produced_no_candidates)
 
+    def _run_with_late_answer(self):
+        """One iteration that finishes long after the derived deadline"""
+        tracer = MagicMock()
+        future = _SpyFuture()
+        future.set_running_or_notify_cancel()
+        clock = _FakeMonotonicClock(step=10.0)
+        started = clock.now
+
+        def answer_late(c):
+            if not future.done() and c.now - started > 10 * self.BUDGET:
+                future.set_result(self._result(1))
+
+        async def run_test():
+            controller = self._controller(tracer)
+            with (
+                patch.object(controller, "_submit_iteration", return_value=future),
+                patch.object(process_parallel_module, "time", clock),
+                patch.object(
+                    process_parallel_module, "asyncio", _ClockSleepAsyncio(clock, answer_late)
+                ),
+            ):
+                await asyncio.wait_for(
+                    controller.run_evolution(
+                        start_iteration=1, max_iterations=1, target_score=None
+                    ),
+                    timeout=10,
+                )
+            return controller
+
+        return asyncio.run(run_test())
+
+    def test_manual_mode_waits_for_a_late_answer(self):
+        self.config.llm.manual_mode = True
+        controller = self._run_with_late_answer()
+        self.assertEqual(controller.successful_iterations, 1)
+        self.assertIsNone(controller.last_iteration_error)
+        self.assertIn("child_1", self.database.programs)
+
+    def test_manual_mode_keeps_an_explicit_result_timeout(self):
+        self.config.llm.manual_mode = True
+        self.config.evaluator.result_timeout = 7.5
+        controller = self._run_with_late_answer()
+        self.assertEqual(controller.successful_iterations, 0)
+        self.assertIn("timed out after 7.5s", controller.last_iteration_error)
+
     def test_overdue_future_is_not_starved_by_newer_completions(self):
         """An overdue future must expire before a newer ready one is
         processed, even while ready results keep arriving."""

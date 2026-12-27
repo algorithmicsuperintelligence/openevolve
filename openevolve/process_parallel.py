@@ -136,9 +136,10 @@ def estimate_result_timeout(
     the batching in run_evolution), and the first result of a wave may have to
     wait out the previous wave.
 
-    This is an estimate, not a promise: custom clients, manual mode, embedding
-    requests and multi-stage cascades are outside it. Anything past it is
-    treated as a stalled worker, not a slow model.
+    This is an estimate, not a promise: custom clients, embedding requests and
+    multi-stage cascades are outside it. Anything past it is treated as a
+    stalled worker, not a slow model. Manual mode does not use it, because a
+    person can take any time to answer.
     """
     llm = config.llm
     gen_models = [m for m in llm.models if (m.weight or 0.0) > 0]
@@ -1183,6 +1184,11 @@ class ProcessParallelController:
             # and a non-finite deadline would restore the original hang.
             result_timeout_seconds = validate_result_timeout(self.config.evaluator.result_timeout)
             result_timeout_source = "evaluator.result_timeout override"
+        elif self.config.llm.manual_mode:
+            # A person answers each LLM call, so there is no time after which
+            # an iteration must be stuck.
+            result_timeout_seconds = math.inf
+            result_timeout_source = "manual mode"
         else:
             result_timeout_seconds = estimate_result_timeout(
                 self.config, self.num_workers, self.num_islands, max_iterations
@@ -1193,10 +1199,13 @@ class ProcessParallelController:
                     "and the llm timeout/retry settings"
                 )
             result_timeout_source = "derived watchdog estimate"
-        logger.info(
-            f"Result deadline: {result_timeout_seconds:g}s per iteration "
-            f"({result_timeout_source})"
-        )
+        if math.isinf(result_timeout_seconds):
+            logger.info(f"Result deadline: none ({result_timeout_source})")
+        else:
+            logger.info(
+                f"Result deadline: {result_timeout_seconds:g}s per iteration "
+                f"({result_timeout_source})"
+            )
 
         def _register(future: Optional[Future], iteration: int, island_id: int) -> None:
             if future is None:
