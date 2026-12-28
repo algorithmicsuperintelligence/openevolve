@@ -21,6 +21,7 @@ from openevolve.utils.trace_export_utils import (
     append_trace_jsonl,
     export_traces,
     export_traces_json,
+    load_traces,
 )
 
 logger = logging.getLogger(__name__)
@@ -178,6 +179,16 @@ class EvolutionTracer:
 
         # Initialize buffer for batched writing
         self.buffer: List[EvolutionTrace] = []
+
+        # JSON and HDF5 files are rewritten as a whole on close, so a resumed run has to keep
+        # the traces that are already there. JSONL appends to the file instead.
+        self.previous_traces: List[Dict[str, Any]] = []
+        if format in ("json", "hdf5") and self.output_path.exists():
+            try:
+                loaded, _ = load_traces(self.output_path, format=format)
+                self.previous_traces = _json_safe_artifacts(loaded)
+            except Exception as e:
+                logger.warning(f"Could not read existing traces from {self.output_path}: {e}")
 
         # For JSON format, keep all traces in memory
         if format == "json":
@@ -375,17 +386,18 @@ class EvolutionTracer:
 
         # For JSON and HDF5, write everything at close
         if self.format == "json" and hasattr(self, "json_traces"):
+            all_traces = self.previous_traces + self.json_traces
             metadata = {
                 "created_at": time.time(),
                 "include_code": self.include_code,
                 "include_prompts": self.include_prompts,
                 "include_changes_description": getattr(self, "include_changes_description", True),
-                "total_traces": len(self.json_traces),
+                "total_traces": len(all_traces),
             }
-            export_traces_json(self.json_traces, self.output_path, metadata=metadata)
+            export_traces_json(all_traces, self.output_path, metadata=metadata)
         elif self.format == "hdf5":
             # Export all buffered traces
-            all_traces = getattr(self, "json_traces", self.buffer)
+            all_traces = self.previous_traces + self.buffer
             if all_traces:
                 metadata = {
                     "created_at": time.time(),
