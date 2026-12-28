@@ -172,6 +172,7 @@ class TaskPool:
     def __init__(self, max_concurrency: int = 10):
         self.max_concurrency = max_concurrency
         self._semaphore: Optional[asyncio.Semaphore] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self.tasks: List[asyncio.Task] = []
 
     @property
@@ -193,6 +194,10 @@ class TaskPool:
         Returns:
             Result of the coroutine
         """
+        # After asyncio.run(), a semaphore that had waiters still refers to the closed loop.
+        if self._loop is not None and self._loop.is_closed():
+            self._semaphore = None
+        self._loop = asyncio.get_running_loop()
         async with self.semaphore:
             return await coro(*args, **kwargs)
 

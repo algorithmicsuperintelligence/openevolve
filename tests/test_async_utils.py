@@ -303,6 +303,17 @@ class TestTaskPool(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTaskPoolConstructedOutsideLoop(unittest.TestCase):
+    def test_pool_reused_across_runs_with_queued_tasks(self):
+        pool = TaskPool(max_concurrency=1)
+        probe = _ConcurrencyProbe()
+
+        async def batch():
+            return await asyncio.gather(*(pool.create_task(probe, i) for i in range(2)))
+
+        for _ in range(2):
+            self.assertEqual(asyncio.run(batch()), [0, 1])
+        self.assertEqual(probe.peak, 1)
+
     def test_pool_created_before_loop_runs(self):
         pool = TaskPool(max_concurrency=2)
 
