@@ -57,6 +57,25 @@ llm:
   retries: 3                          # Number of retries for failed requests
   retry_delay: 5                      # Delay between retries in seconds
 
+  # Optional adaptive multi-armed bandit scheduler for the evolution LLM ensemble.
+  # Omit (or set strategy: "static") to keep fixed static weighted sampling.
+  # adaptive_ensemble:
+  #   strategy: "discounted_ucb1"     # "static", "discounted_ucb1", or "discounted_thompson"
+  #   discount_factor: 0.95           # Exponential forgetting factor gamma in (0, 1]
+  #   min_weight: 0.05                # Per-active-model exploration floor in [0, 1/k]
+  #   warmup_pulls_per_model: 1       # Initial round-robin pulls per active model
+  #   ucb_c: 0.5                      # Exploration bonus scale for discounted_ucb1
+  #   prior_alpha: 1.0                # Beta prior alpha for discounted_thompson
+  #   prior_beta: 1.0                 # Beta prior beta for discounted_thompson
+  #   valid_reward: 0.25              # Base reward for valid evaluated candidates
+  #   improvement_weight: 0.75        # Weight on positive relative fitness improvement
+  #   improvement_scale: 0.1          # Saturation scale for tanh(delta / scale)
+  #   cost_penalty_weight: 0.0        # Optional token-usage penalty weight
+  #   token_cost_scale: 10000.0       # Reference token count for cost penalty
+  #   latency_penalty_weight: 0.0     # Optional LLM latency penalty weight
+  #   latency_cost_scale: 60.0        # Reference latency (seconds) for penalty
+  #   seed: null                      # Optional isolated RNG seed
+
 # Prompt configuration
 prompt:
   template_dir: null                  # Custom directory for prompt templates

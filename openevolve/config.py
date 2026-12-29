@@ -8,7 +8,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union
 
 import dacite
 import yaml
@@ -111,6 +111,164 @@ class LLMModelConfig:
         self.api_key = _resolve_env_var(self.api_key)
 
 
+VALID_ADAPTIVE_ENSEMBLE_STRATEGIES = ("static", "discounted_ucb1", "discounted_thompson")
+
+
+def _validate_adaptive_float(
+    field_name: str,
+    value: Any,
+    *,
+    min_value: Optional[float] = None,
+    min_exclusive: bool = False,
+    max_value: Optional[float] = None,
+) -> float:
+    """Validate a finite numeric AdaptiveEnsembleConfig parameter (rejecting booleans)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"llm.adaptive_ensemble.{field_name} must be a finite number")
+    try:
+        fval = float(value)
+    except OverflowError:
+        raise ValueError(
+            f"llm.adaptive_ensemble.{field_name} must be a finite number representable as a float"
+        ) from None
+    if not math.isfinite(fval):
+        raise ValueError(f"llm.adaptive_ensemble.{field_name} must be finite, got {value!r}")
+    if min_value is not None:
+        if (min_exclusive and fval <= min_value) or (not min_exclusive and fval < min_value):
+            op = ">" if min_exclusive else ">="
+            raise ValueError(
+                f"llm.adaptive_ensemble.{field_name} must be {op} {min_value}, got {value!r}"
+            )
+    if max_value is not None and fval > max_value:
+        raise ValueError(
+            f"llm.adaptive_ensemble.{field_name} must be <= {max_value}, got {value!r}"
+        )
+    return fval
+
+
+@dataclass
+class AdaptiveEnsembleConfig:
+    """Opt-in adaptive multi-armed bandit scheduler for the evolution LLM ensemble.
+
+    When omitted (null) or ``strategy == "static"``, OpenEvolve keeps the default
+    static weighted sampling and its RNG sequence byte-for-byte unchanged.
+
+    Supported adaptive strategies:
+      - ``"discounted_ucb1"``: Discounted UCB1 (Garivier & Moulines, 2008) with
+        exponentially decayed effective pull counts and reward sums.
+      - ``"discounted_thompson"``: Discounted Beta-Bernoulli Thompson Sampling
+        (Raj & Kalyani, 2017) with exponentially decayed Beta pseudo-counts.
+    """
+
+    strategy: str = "static"
+    discount_factor: float = 0.95
+    min_weight: float = 0.05
+    warmup_pulls_per_model: int = 1
+    ucb_c: float = 0.5
+    prior_alpha: float = 1.0
+    prior_beta: float = 1.0
+    valid_reward: float = 0.25
+    improvement_weight: float = 0.75
+    improvement_scale: float = 0.1
+    cost_penalty_weight: float = 0.0
+    token_cost_scale: float = 10000.0
+    latency_penalty_weight: float = 0.0
+    latency_cost_scale: float = 60.0
+    seed: Optional[int] = None
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.strategy, str)
+            or self.strategy not in VALID_ADAPTIVE_ENSEMBLE_STRATEGIES
+        ):
+            raise ValueError(
+                "llm.adaptive_ensemble.strategy must be one of "
+                f"{VALID_ADAPTIVE_ENSEMBLE_STRATEGIES}, got {self.strategy!r}"
+            )
+        self.discount_factor = _validate_adaptive_float(
+            "discount_factor",
+            self.discount_factor,
+            min_value=0.0,
+            min_exclusive=True,
+            max_value=1.0,
+        )
+        self.min_weight = _validate_adaptive_float(
+            "min_weight",
+            self.min_weight,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        if (
+            isinstance(self.warmup_pulls_per_model, bool)
+            or not isinstance(self.warmup_pulls_per_model, int)
+            or self.warmup_pulls_per_model < 0
+        ):
+            raise ValueError(
+                "llm.adaptive_ensemble.warmup_pulls_per_model must be a non-negative integer, "
+                f"got {self.warmup_pulls_per_model!r}"
+            )
+        self.ucb_c = _validate_adaptive_float("ucb_c", self.ucb_c, min_value=0.0)
+        self.prior_alpha = _validate_adaptive_float(
+            "prior_alpha", self.prior_alpha, min_value=0.0, min_exclusive=True
+        )
+        self.prior_beta = _validate_adaptive_float(
+            "prior_beta", self.prior_beta, min_value=0.0, min_exclusive=True
+        )
+        self.valid_reward = _validate_adaptive_float(
+            "valid_reward", self.valid_reward, min_value=0.0
+        )
+        self.improvement_weight = _validate_adaptive_float(
+            "improvement_weight", self.improvement_weight, min_value=0.0
+        )
+        total_reward_weight = self.valid_reward + self.improvement_weight
+        if not math.isfinite(total_reward_weight) or total_reward_weight <= 0.0:
+            raise ValueError(
+                "llm.adaptive_ensemble.valid_reward + improvement_weight must be positive and finite"
+            )
+        self.improvement_scale = _validate_adaptive_float(
+            "improvement_scale", self.improvement_scale, min_value=0.0, min_exclusive=True
+        )
+        self.cost_penalty_weight = _validate_adaptive_float(
+            "cost_penalty_weight", self.cost_penalty_weight, min_value=0.0
+        )
+        self.token_cost_scale = _validate_adaptive_float(
+            "token_cost_scale", self.token_cost_scale, min_value=0.0, min_exclusive=True
+        )
+        self.latency_penalty_weight = _validate_adaptive_float(
+            "latency_penalty_weight", self.latency_penalty_weight, min_value=0.0
+        )
+        self.latency_cost_scale = _validate_adaptive_float(
+            "latency_cost_scale", self.latency_cost_scale, min_value=0.0, min_exclusive=True
+        )
+        if self.seed is not None and (
+            isinstance(self.seed, bool) or not isinstance(self.seed, int)
+        ):
+            raise ValueError("llm.adaptive_ensemble.seed must be an integer or null")
+
+    @property
+    def is_enabled(self) -> bool:
+        """True when an adaptive bandit strategy is selected."""
+        return self.strategy != "static"
+
+    def validate_for_models(self, models: Sequence[LLMModelConfig]) -> None:
+        """Validate ``min_weight`` against the number of active (positive-weight) models."""
+        if not self.is_enabled or not models:
+            return
+        active_count = sum(
+            1
+            for m in models
+            if not isinstance(m.weight, bool)
+            and isinstance(m.weight, (int, float))
+            and math.isfinite(m.weight)
+            and m.weight > 0.0
+        )
+        if active_count > 0 and self.min_weight * active_count > 1.0 + 1e-12:
+            raise ValueError(
+                f"llm.adaptive_ensemble.min_weight ({self.min_weight}) exceeds "
+                f"1 / {active_count} ({1.0 / active_count:.6g}) for {active_count} active model(s)"
+            )
+
+
 @dataclass
 class LLMConfig(LLMModelConfig):
     """Configuration for LLM models"""
@@ -147,6 +305,11 @@ class LLMConfig(LLMModelConfig):
 
     # Manual mode switch
     manual_mode: bool = False
+
+    # Opt-in adaptive multi-armed bandit ensemble scheduler; null or strategy="static"
+    # keeps default static weighted sampling and its RNG sequence unchanged.
+    # Deliberately the LAST field so positional LLMConfig(...) calls keep their meaning.
+    adaptive_ensemble: Optional[AdaptiveEnsembleConfig] = None
 
     def __post_init__(self):
         """Post-initialization to set up model configurations"""
@@ -215,6 +378,8 @@ class LLMConfig(LLMModelConfig):
             "manual_mode": self.manual_mode,
         }
         self.update_model_params(shared_config)
+        if self.adaptive_ensemble is not None:
+            self.adaptive_ensemble.validate_for_models(self.models)
 
     def update_model_params(self, args: Dict[str, Any], overwrite: bool = False) -> None:
         """Update model parameters for all models"""
@@ -277,6 +442,8 @@ class LLMConfig(LLMModelConfig):
             "reasoning_effort": self.reasoning_effort,
         }
         self.update_model_params(shared_config)
+        if self.adaptive_ensemble is not None:
+            self.adaptive_ensemble.validate_for_models(self.models)
 
 
 @dataclass
@@ -724,6 +891,20 @@ class Config:
                 for entry in config_dict["llm"].get(key) or []:
                     if isinstance(entry, dict) and entry.get("temperature", 0) is None:
                         entry["_omit_temperature"] = True
+
+            if isinstance(config_dict["llm"], dict) and "adaptive_ensemble" in config_dict["llm"]:
+                adaptive_val = config_dict["llm"]["adaptive_ensemble"]
+                if isinstance(adaptive_val, dict):
+                    allowed = {f.name for f in fields(AdaptiveEnsembleConfig)}
+                    unknown = set(adaptive_val) - allowed
+                    if unknown:
+                        raise ValueError(
+                            "Unknown llm.adaptive_ensemble keys: " + ", ".join(sorted(unknown))
+                        )
+                elif adaptive_val is not None and not isinstance(
+                    adaptive_val, AdaptiveEnsembleConfig
+                ):
+                    raise ValueError("llm.adaptive_ensemble must be a mapping or null")
 
         # dacite silently drops unknown keys; a typo inside the lexicase block
         # would otherwise disable the intended behavior without any warning.
