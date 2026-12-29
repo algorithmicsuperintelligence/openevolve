@@ -19,6 +19,8 @@ from openevolve.database import Program
 from openevolve.utils.code_utils import extract_code_language
 from openevolve.utils.metrics_utils import is_failed_evaluation
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class Population:
@@ -251,6 +253,7 @@ async def _run_coevolution(
             # from freshly evaluated retained programs, rather than changing only
             # metrics under indices that still encode the previous matchup.
             # UUIDs are not a reproducible tie-breaker for rebuilding the archive.
+            refreshed = 0
             for saved in sorted(
                 old["programs"],
                 key=lambda item: (item["iteration_found"], item["generation"], item["code"]),
@@ -258,9 +261,10 @@ async def _run_coevolution(
                 program = Program.from_dict(copy.deepcopy(saved))
                 program.metrics = await engine.evaluator.evaluate_program(program.code, program.id)
                 if not _has_finite_score(program.metrics):
-                    raise ValueError(
-                        f"Re-evaluation failed for {name}/{program.id}: {program.metrics}"
-                    )
+                    failure = f"Re-evaluation failed for {name}/{program.id}: {program.metrics}"
+                    logger.warning(f"{failure}. Dropping this program")
+                    continue
+                refreshed += 1
                 program.artifacts_json = None
                 program.artifact_dir = None
                 program.prompts = None
@@ -271,6 +275,8 @@ async def _run_coevolution(
                 artifacts = engine.evaluator.get_pending_artifacts(program.id)
                 if artifacts and program.id in engine.database.programs:
                     engine.database.store_artifacts(program.id, artifacts)
+            if not refreshed:
+                raise ValueError(failure)
             # run() treats an already populated database's cursor as its next iteration.
             engine.database.last_iteration = old["last_iteration"] + 1
             for key, value in old.get("schedule", {}).items():
@@ -279,10 +285,14 @@ async def _run_coevolution(
             if champion is None or not _has_finite_score(champion.metrics):
                 raise ValueError(f"No valid champion for {name}")
             updated = copy.deepcopy(state)
-            for program in engine.database.programs.values():
+            # A generated program can fail or score NaN. The next phase could not use it.
+            valid = [p for p in engine.database.programs.values() if _has_finite_score(p.metrics)]
+            for program in valid:
                 program.metadata["coevolution_context"] = context_id
+                # The parent can be one of the programs left out here
+                program.metadata.pop("parent_metrics", None)
             updated["populations"][name] = {
-                "programs": [p.to_dict() for p in engine.database.programs.values()],
+                "programs": [p.to_dict() for p in valid],
                 "last_iteration": engine.database.last_iteration,
                 "champion": champion.id,
                 "schedule": {
@@ -299,7 +309,7 @@ async def _run_coevolution(
                     "population": name,
                     "context": context_id,
                     "opponent_ids": [item.id for item in opponents],
-                    "refreshed_programs": len(old["programs"]),
+                    "refreshed_programs": refreshed,
                     "champion": champion.id,
                     "metrics": champion.metrics,
                     "output_dir": str(attempt.resolve()),
