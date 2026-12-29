@@ -139,7 +139,13 @@ def _find_search_lines(lines: List[str], search_lines: List[str]) -> int:
 
     Matches exactly first, then ignoring trailing whitespace on each line, since
     LLMs often drop or add trailing spaces in SEARCH text. Returns -1 if absent.
+
+    Blank search_lines only match when all of lines is blank. They name no place in
+    other text, where the first blank line can be anywhere, such as in a docstring.
     """
+    if not any(line.strip() for line in search_lines):
+        return -1 if any(line.strip() for line in lines) else 0
+
     size = len(search_lines)
     for i in range(len(lines) - size + 1):
         if lines[i : i + size] == search_lines:

@@ -53,6 +53,20 @@ class TestChangesDescriptionWorkerRouting(_WorkerTestBase):
         self.assertEqual(self.evaluated_code(), "x = 2\ny = 1")
         self.assertEqual(result.child_program_dict["changes_description"], "New description")
 
+    def test_empty_search_fills_an_empty_description(self):
+        # initial_changes_description is empty by default, so no other SEARCH can match it
+        parent = self.snapshot["programs"]["parent"]
+        parent["changes_description"] = ""
+        parent["code"] = "x = 1\n\ny = 1"
+        response = (
+            "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\n=======\nRaised x\n>>>>>>> REPLACE\n"
+        )
+        result = self._run(response)
+        self.assertIsNone(result.error)
+        self.assertEqual(self.evaluated_code(), "x = 2\n\ny = 1")
+        self.assertEqual(result.child_program_dict["changes_description"], "Raised x")
+
     def test_worker_rejects_new_description_when_code_diff_does_not_match(self):
         response = (
             "<<<<<<< SEARCH\nz = 99\n=======\nz = 100\n>>>>>>> REPLACE\n"
