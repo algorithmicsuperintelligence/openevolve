@@ -690,7 +690,8 @@ def _run_iteration(
             if not new_code:
                 return _reject(error=f"No valid code found in response")
 
-            if new_code == parent.code:
+            # The parsed rewrite has no newline at its end, but most program files do
+            if new_code.strip() == parent.code.strip():
                 return _reject(error="Rewrite is identical to the parent program")
 
             child_code = new_code

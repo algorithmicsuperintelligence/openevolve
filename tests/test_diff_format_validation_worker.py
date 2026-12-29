@@ -234,6 +234,12 @@ class TestWorkerUnappliedDiffs(_WorkerTestBase):
         result = self._run(f"```python\n{PARENT_CODE}\n```")
         self.assert_rejected(result, "Rewrite is identical to the parent program")
 
+    def test_identical_full_rewrite_of_a_file_with_final_newline_is_rejected(self):
+        self.snapshot["programs"]["parent"]["code"] = PARENT_CODE + "\n"
+        self.config.diff_based_evolution = False
+        result = self._run(f"```python\n{PARENT_CODE}\n```")
+        self.assert_rejected(result, "Rewrite is identical to the parent program")
+
     def test_changed_full_rewrite_is_evaluated(self):
         self.config.diff_based_evolution = False
         result = self._run("```python\nx = 5\ny = 1\n```")
