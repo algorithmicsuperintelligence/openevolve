@@ -10,7 +10,7 @@ import base64
 import json
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 
@@ -77,6 +77,16 @@ class TestTraceArtifactSerialization(unittest.TestCase):
             record["artifacts"]["blob"],
             {"__bytes__": base64.b64encode(BINARY).decode("ascii")},
         )
+
+    def test_jsonl_export_stores_other_objects_as_text(self):
+        trace = make_trace()
+        trace.artifacts = {"failed_cases": {3}, "log": PurePosixPath("runs/7.log")}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.jsonl"
+            append_trace_jsonl(trace, path)
+            record = json.loads(path.read_text().strip())
+
+        self.assertEqual(record["artifacts"], {"failed_cases": [3], "log": "runs/7.log"})
 
     def test_json_export_accepts_binary_artifacts(self):
         trace = make_trace()

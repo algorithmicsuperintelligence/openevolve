@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 
 from openevolve.config import DatabaseConfig
+from openevolve.evolution_trace import _json_safe_artifacts
 from openevolve.lexicase import EpsilonLexicaseSelector
 from openevolve.population import (
     ArchiveDecision,
@@ -2986,7 +2987,7 @@ class ProgramDatabase:
 
         # Store small artifacts as JSON
         if small_artifacts:
-            program.artifacts_json = json.dumps(small_artifacts, default=self._artifact_serializer)
+            program.artifacts_json = json.dumps(_json_safe_artifacts(small_artifacts))
             logger.debug(f"Stored {len(small_artifacts)} small artifacts for program {program_id}")
 
         # Store large artifacts to disk
@@ -3038,12 +3039,6 @@ class ProgramDatabase:
             return len(value)
         else:
             return len(str(value).encode("utf-8"))
-
-    def _artifact_serializer(self, obj):
-        """JSON serializer for artifacts that handles bytes"""
-        if isinstance(obj, bytes):
-            return {"__bytes__": base64.b64encode(obj).decode("utf-8")}
-        raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
     def _artifact_deserializer(self, dct):
         """JSON deserializer for artifacts that handles bytes"""
