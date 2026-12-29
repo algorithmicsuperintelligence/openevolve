@@ -8,6 +8,7 @@ shape the result -- without any LLM or evolution run.
 """
 
 import importlib.util
+import math
 import os
 import sys
 import tempfile
@@ -406,6 +407,14 @@ def sample_benchmark(instance):
     return instance.value() / 4
 
 
+SAMPLE_SCALE = 4
+
+
+def evaluate(instance):
+    """A benchmark that uses an import and a constant of its module, and has a common name."""
+    return {"score": math.sqrt(instance.value()) / SAMPLE_SCALE}
+
+
 class TestEvolveHelpers(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -464,6 +473,17 @@ class TestEvolveHelpers(unittest.TestCase):
         right = self.write("right.py", "def sample_square(x):\n    return x * x\n")
         self.assertEqual(evaluate(right)["combined_score"], 0.0)
 
+    def test_evolve_function_with_values_whose_repr_is_not_source(self):
+        cases = [([], math.inf), ([3, 1], 1), ([Path("a")], Path("a"))]
+        with mock.patch.object(api, "run_evolution") as run:
+            evolve_function(sample_square, cases, iterations=1)
+        evaluate_program = self.evaluator_from(run)
+        shortest = self.write(
+            "shortest.py",
+            "def sample_square(x):\n    return min(x, default=float('inf'))\n",
+        )
+        self.assertEqual(evaluate_program(shortest)["tests_passed"], 3)
+
     def test_evolve_function_rejects_lambda(self):
         square = lambda x: x * x  # noqa: E731
         with mock.patch.object(api, "run_evolution") as run:
@@ -508,6 +528,13 @@ class TestEvolveHelpers(unittest.TestCase):
             "failalgo.py", "class SampleAlgo:\n    def value(self):\n        raise RuntimeError\n"
         )
         self.assertEqual(evaluate(failing)["combined_score"], 0.0)
+
+    def test_evolve_algorithm_benchmark_keeps_its_module_globals(self):
+        with mock.patch.object(api, "run_evolution") as run:
+            evolve_algorithm(SampleAlgo, evaluate, iterations=1)
+        evaluate_program = self.evaluator_from(run)
+        good = self.write("algo.py", "class SampleAlgo:\n    def value(self):\n        return 4\n")
+        self.assertEqual(evaluate_program(good), {"score": 0.5, "combined_score": 0.5})
 
     def test_evolve_code_forwards_evaluator_and_iterations(self):
         with mock.patch.object(api, "run_evolution") as run:

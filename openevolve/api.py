@@ -7,12 +7,15 @@ import asyncio
 import inspect
 import os
 import pickle
+import sys
 import tempfile
 import textwrap
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import cloudpickle
 
 from openevolve.config import Config, LLMModelConfig, load_config
 from openevolve.controller import OpenEvolve
@@ -447,13 +450,15 @@ def evolve_function(
 
     # Create a self-contained evaluator as a code string so it works in subprocesses.
     # Closure-based evaluators fail with process-based parallelism because subprocess
-    # workers cannot access the parent process's memory.
+    # workers cannot access the parent process's memory. The test cases are pickled because
+    # the repr of many values, such as float("inf"), is not valid source code.
     evaluator_code = f"""
 import importlib.util
 import copy
+import pickle
 
 FUNC_NAME = {func_name!r}
-TEST_CASES = {test_cases!r}
+TEST_CASES = pickle.loads({cloudpickle.dumps(test_cases)!r})
 
 def evaluate(program_path):
     '''Auto-generated evaluator for evolve_function'''
@@ -504,6 +509,20 @@ def evaluate(program_path):
     )
 
 
+def _pickle_benchmark(benchmark: Callable) -> bytes:
+    """Pickle a benchmark together with the globals it uses, such as imports and helpers."""
+    module = sys.modules.get(getattr(benchmark, "__module__", None) or "")
+    if module is None or not inspect.isfunction(benchmark):
+        return cloudpickle.dumps(benchmark)
+    # cloudpickle stores only the name of a function from an importable module. The
+    # evaluator must not depend on that module, so ask for the function itself.
+    cloudpickle.register_pickle_by_value(module)
+    try:
+        return cloudpickle.dumps(benchmark)
+    finally:
+        cloudpickle.unregister_pickle_by_value(module)
+
+
 def evolve_algorithm(
     algorithm_class: type, benchmark: Callable, iterations: int = 100, **kwargs
 ) -> EvolutionResult:
@@ -549,15 +568,15 @@ def evolve_algorithm(
     class_source = _mark_python_body(textwrap.dedent(inspect.getsource(algorithm_class)))
 
     # Create a self-contained evaluator as a code string so it works in subprocesses.
+    # The benchmark is pickled so that it keeps the imports, helpers and constants it uses.
     class_name = algorithm_class.__name__
-    benchmark_source = textwrap.dedent(inspect.getsource(benchmark))
 
     evaluator_code = f"""
 import importlib.util
+import pickle
 
 CLASS_NAME = {class_name!r}
-
-{benchmark_source}
+BENCHMARK = pickle.loads({_pickle_benchmark(benchmark)!r})
 
 def evaluate(program_path):
     '''Auto-generated evaluator for evolve_algorithm'''
@@ -579,7 +598,7 @@ def evaluate(program_path):
 
     try:
         instance = AlgorithmClass()
-        metrics = {benchmark.__name__}(instance)
+        metrics = BENCHMARK(instance)
         if not isinstance(metrics, dict):
             metrics = {{"score": metrics}}
         if "combined_score" not in metrics:
