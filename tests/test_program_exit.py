@@ -103,7 +103,8 @@ class TestEvaluatorProgramExit(ProgramExitTestCase):
 
 class TestRunProgramExit(ProgramExitTestCase):
     def test_run_goes_on_after_a_program_exits(self):
-        replies = [EXITING["at import, code 0"], EXITING["in the call, code 0"], GOOD]
+        # A reply that repeats its parent, which can be GOOD, is rejected without an evaluation
+        replies = [EXITING["at import, code 0"], EXITING["in the call, code 0"], GOOD + "# 2\n"]
 
         def init_client(model_config):
             class Model:
