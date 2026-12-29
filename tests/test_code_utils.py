@@ -451,6 +451,19 @@ class TestSearchWhitespaceTolerance(unittest.TestCase):
         code, applied = apply_diff_blocks("x = 1", [("y = 1", "y = 2"), ("x = 1", "x = 3")])
         self.assertEqual((code, applied), ("x = 3", 1))
 
+    def test_blank_search_does_not_match_a_blank_line(self):
+        original = '"""Title\n\n\nDetails\n"""\nx = 1\n'
+        for search in ("", "  ", "\n"):
+            with self.subTest(search=search):
+                result = apply_diff_blocks(original, [(search, "y = 2"), ("x = 1", "x = 3")])
+                self.assertEqual(result, (original.replace("x = 1", "x = 3"), 1))
+        diff = "<<<<<<< SEARCH\n=======\ny = 2\n>>>>>>> REPLACE"
+        self.assertEqual(apply_diff(original, diff), original)
+
+    def test_blank_search_fills_blank_text(self):
+        self.assertEqual(apply_diff_blocks("", [("", "x = 1")]), ("x = 1", 1))
+        self.assertEqual(apply_diff_blocks("\n", [("", "x = 1")]), ("x = 1\n", 1))
+
 
 class TestCrLfLineEndings(unittest.TestCase):
     """CRLF sources keep CRLF output and match LF diffs"""
