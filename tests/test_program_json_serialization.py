@@ -6,12 +6,17 @@ flow into ``Program.metrics`` and are written to disk by ``ProgramDatabase.save`
 raises ``TypeError: Object of type int64 is not JSON serializable``.
 """
 
+import asyncio
 import json
+import os
+import tempfile
 import unittest
 
 import numpy as np
 
-from openevolve.database import Program
+from openevolve.config import Config
+from openevolve.database import Program, ProgramDatabase
+from openevolve.evaluator import Evaluator
 
 
 class TestProgramToDictJsonSerializable(unittest.TestCase):
@@ -59,13 +64,6 @@ class TestProgramToDictJsonSerializable(unittest.TestCase):
 
 class TestEvaluatorCoercesMetrics(unittest.TestCase):
     def test_evaluate_program_returns_native_types(self):
-        import asyncio
-        import os
-        import tempfile
-
-        from openevolve.config import Config
-        from openevolve.evaluator import Evaluator
-
         workdir = tempfile.mkdtemp()
         eval_file = os.path.join(workdir, "myeval.py")
         with open(eval_file, "w", encoding="utf-8") as f:
@@ -90,6 +88,46 @@ class TestEvaluatorCoercesMetrics(unittest.TestCase):
         self.assertIs(type(metrics["count"]), int)
         self.assertEqual(metrics["values"], [1.0, 2.0])
         json.dumps(metrics)
+
+    def test_a_program_with_metrics_that_json_does_not_know_can_be_saved(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as workdir:
+            eval_file = os.path.join(workdir, "myeval.py")
+            with open(eval_file, "w", encoding="utf-8") as f:
+                f.write(
+                    "import numpy as np\n"
+                    "from fractions import Fraction\n"
+                    "class Tensor:\n"
+                    "    def tolist(self):\n"
+                    "        return 0.25\n"
+                    "def evaluate(program_path):\n"
+                    "    return {'combined_score': Fraction(1, 2), 'error': ValueError('no solution'),"
+                    " 'loss': Tensor(), 'wide': np.longdouble(0.5),"
+                    " 'cases': {(3, 4): {np.int64(7)}}, 'type': np.float32}\n"
+                )
+            config = Config()
+            config.evaluator.cascade_evaluation = False
+            config.evaluator.max_retries = 0
+            config.database.in_memory = True
+            evaluator = Evaluator(config.evaluator, eval_file)
+            metrics = asyncio.run(evaluator.evaluate_program("x = 1", "p"))
+
+            database = ProgramDatabase(config.database)
+            database.add(Program(id="p", code="x = 1", metrics=metrics))
+            database.save(workdir)
+            loaded = ProgramDatabase(config.database)
+            loaded.load(workdir)
+
+        self.assertEqual(
+            loaded.get("p").metrics,
+            {
+                "combined_score": 0.5,
+                "error": "no solution",
+                "loss": 0.25,
+                "wide": 0.5,
+                "cases": {"(3, 4)": [7]},
+                "type": str(np.float32),
+            },
+        )
 
 
 if __name__ == "__main__":

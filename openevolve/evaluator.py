@@ -125,23 +125,39 @@ def strip_python_comments(code: str) -> str:
     return code
 
 
+def _native_key(key: Any) -> Any:
+    """Return a dictionary key that JSON accepts"""
+    native = _native_metric_value(key)
+    return native if native is None or isinstance(native, (str, int, float)) else str(key)
+
+
 def _native_metric_value(value: Any) -> Any:
     """Return a JSON-serializable native Python value for one metric.
 
     Evaluators commonly return numpy scalars (np.float64/int64/bool_) or arrays; those
     are not JSON-serializable and would break checkpoint and evolution-trace export.
     Containers are normalized recursively, so per-case score lists or breakdown dicts
-    built from numpy values stay JSON-safe too.
+    built from numpy values stay JSON-safe too. Other arrays and scalars with tolist()
+    (torch, jax) and other numbers (Fraction, Decimal) are converted as well, and an
+    object without a native form, such as an exception, is stored as its text.
     """
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
+    if hasattr(value, "tolist") and not isinstance(value, type):
+        native = value.tolist()
+        # np.longdouble has no native type and returns itself
+        if type(native) is not type(value):
+            return _native_metric_value(native)
+    if value is None or isinstance(value, (str, int, float)):
+        return value
     if isinstance(value, dict):
-        return {key: _native_metric_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+        return {_native_key(key): _native_metric_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
         return [_native_metric_value(item) for item in value]
-    return value
+    if hasattr(value, "__float__"):
+        try:
+            return float(value)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return str(value)
 
 
 def _cascade_metric_value(value: Union[bool, int, float]) -> Union[bool, int, float]:
