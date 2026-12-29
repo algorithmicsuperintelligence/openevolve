@@ -846,7 +846,8 @@ class Config:
         """Load configuration from a YAML file"""
         config_path = Path(path).resolve()
         with open(config_path, "r", encoding="utf-8") as f:
-            config_dict = yaml.safe_load(f)
+            # A file with no settings (empty, or only comments) loads as None
+            config_dict = yaml.safe_load(f) or {}
         config = cls.from_dict(config_dict)
 
         # Resolve template_dir relative to config file location
