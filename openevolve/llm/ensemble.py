@@ -9,9 +9,10 @@ import math
 import random
 from typing import Any, Dict, List, Optional, Tuple
 
+from openevolve.config import AdaptiveEnsembleConfig, LLMModelConfig
+from openevolve.llm.bandit import BanditEnsembleScheduler
 from openevolve.llm.base import LLMInterface
 from openevolve.llm.openai import OpenAILLM
-from openevolve.config import LLMModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,11 @@ def _create_model(model_cfg: LLMModelConfig) -> LLMInterface:
 class LLMEnsemble:
     """Ensemble of LLMs"""
 
-    def __init__(self, models_cfg: List[LLMModelConfig]):
+    def __init__(
+        self,
+        models_cfg: List[LLMModelConfig],
+        adaptive_config: Optional[AdaptiveEnsembleConfig] = None,
+    ):
         self.models_cfg = models_cfg
 
         # Validate weights before initializing clients, which may have side effects.
@@ -95,6 +100,21 @@ class LLMEnsemble:
             self.weights = [weight / scale for weight in self.weights]
             total = sum(self.weights)
         self.weights = [weight / total for weight in self.weights]
+
+        # Validate adaptive scheduler configuration before initializing clients.
+        self.adaptive_config = adaptive_config
+        self.bandit_scheduler: Optional[BanditEnsembleScheduler] = None
+        if adaptive_config is not None and adaptive_config.is_enabled and models_cfg:
+            fallback_seed = (
+                models_cfg[0].random_seed
+                if hasattr(models_cfg[0], "random_seed") and models_cfg[0].random_seed is not None
+                else None
+            )
+            self.bandit_scheduler = BanditEnsembleScheduler(
+                models_cfg,
+                adaptive_config,
+                fallback_seed=fallback_seed,
+            )
 
         self.models = [_create_model(model_cfg) for model_cfg in models_cfg]
 
@@ -125,24 +145,45 @@ class LLMEnsemble:
         self.last_usage: Optional[Dict[str, Any]] = None
         # Usage summed over every call since the last take_usage()
         self._usage: Optional[Dict[str, Any]] = None
-        # Configured name of the model sampled for the latest request
+        # Configured name and index of the model sampled for the latest request
         self.last_model: Optional[str] = None
+        self.last_model_index: Optional[int] = None
         # Set by reseed(); gives each iteration's requests their own seed
         self._iteration: Optional[int] = None
 
-    async def generate(self, prompt: str, **kwargs) -> str:
-        """Generate text using a randomly selected model based on weights"""
-        index = self._sample_index()
+    def _resolve_model_index(self, model_index: Optional[int]) -> int:
+        """Validate an explicit model index or sample one from the ensemble."""
+        if model_index is None:
+            return self._sample_index()
+        if isinstance(model_index, bool) or not isinstance(model_index, int):
+            raise ValueError(f"model_index must be an integer, got {model_index!r}")
+        if not 0 <= model_index < len(self.models):
+            raise IndexError(
+                f"model_index {model_index} out of range for ensemble of size {len(self.models)}"
+            )
+        self.last_model = self.models_cfg[model_index].name
+        self.last_model_index = model_index
+        logger.info(f"Sampled model: {self.last_model}")
+        return model_index
+
+    async def generate(self, prompt: str, *, model_index: Optional[int] = None, **kwargs) -> str:
+        """Generate text using a selected or randomly sampled model"""
+        index = self._resolve_model_index(model_index)
         model = self.models[index]
         res = await model.generate(prompt, **self._request_kwargs(index, kwargs))
         self._record_usage(model)
         return res
 
     async def generate_with_context(
-        self, system_message: str, messages: List[Dict[str, str]], **kwargs
+        self,
+        system_message: str,
+        messages: List[Dict[str, str]],
+        *,
+        model_index: Optional[int] = None,
+        **kwargs,
     ) -> str:
         """Generate text using a system message and conversational context"""
-        index = self._sample_index()
+        index = self._resolve_model_index(model_index)
         model = self.models[index]
         res = await model.generate_with_context(
             system_message, messages, **self._request_kwargs(index, kwargs)
@@ -182,11 +223,39 @@ class LLMEnsemble:
         return {**kwargs, "seed": int.from_bytes(digest[:4], "big") & 0x7FFFFFFF}
 
     def _sample_index(self) -> int:
-        """Index of a model sampled from the ensemble based on weights"""
-        index = self.random_state.choices(range(len(self.models)), weights=self.weights, k=1)[0]
+        """Index of a model sampled from the ensemble (bandit if enabled, else static weights)"""
+        if self.bandit_scheduler is not None:
+            index = self.bandit_scheduler.select_arm()
+        else:
+            index = self.random_state.choices(range(len(self.models)), weights=self.weights, k=1)[0]
         self.last_model = self.models_cfg[index].name
+        self.last_model_index = index
         logger.info(f"Sampled model: {self.last_model}")
         return index
+
+    def record_outcome(self, model_index: int, reward: float) -> Optional[float]:
+        """Record a reward outcome for ``model_index`` when adaptive scheduling is enabled."""
+        if self.bandit_scheduler is None:
+            return None
+        return self.bandit_scheduler.update(model_index, reward)
+
+    def get_bandit_stats(self) -> Optional[Dict[str, Any]]:
+        """Return current adaptive bandit statistics, or None when using static weights."""
+        if self.bandit_scheduler is None:
+            return None
+        return self.bandit_scheduler.get_summary()
+
+    def get_bandit_state(self) -> Optional[Dict[str, Any]]:
+        """Return serializable adaptive bandit state, or None when using static weights."""
+        if self.bandit_scheduler is None:
+            return None
+        return self.bandit_scheduler.get_state()
+
+    def set_bandit_state(self, state: Dict[str, Any]) -> None:
+        """Restore checkpointed adaptive bandit state when adaptive scheduling is enabled."""
+        if self.bandit_scheduler is None:
+            raise ValueError("Cannot restore bandit state on a static LLMEnsemble")
+        self.bandit_scheduler.set_state(state)
 
     def _sample_model(self) -> LLMInterface:
         """Sample a model from the ensemble based on weights"""

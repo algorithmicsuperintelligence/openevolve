@@ -173,7 +173,18 @@ class OpenEvolve:
             self.config.file_suffix = self.file_extension
 
         # Initialize components
-        self.llm_ensemble = LLMEnsemble(self.config.llm.models)
+        if (
+            self.config.llm.adaptive_ensemble is not None
+            and self.config.llm.adaptive_ensemble.is_enabled
+        ):
+            self.llm_ensemble = LLMEnsemble(
+                self.config.llm.models,
+                adaptive_config=self.config.llm.adaptive_ensemble,
+            )
+            self.bandit_scheduler = self.llm_ensemble.bandit_scheduler
+        else:
+            self.llm_ensemble = LLMEnsemble(self.config.llm.models)
+            self.bandit_scheduler = None
         self.llm_evaluator_ensemble = LLMEnsemble(self.config.llm.evaluator_models)
 
         self.prompt_sampler = PromptSampler(self.config.prompt)
@@ -495,15 +506,20 @@ class OpenEvolve:
                     self._save_best_program(best)
                     return best
 
+            parallel_kwargs: Dict[str, Any] = {
+                "file_suffix": self.config.file_suffix,
+                "island_selector": self.island_selector,
+                "log_file": getattr(self, "_log_file", None),
+                "run_id": self.run_id,
+            }
+            if self.bandit_scheduler is not None:
+                parallel_kwargs["bandit_scheduler"] = self.bandit_scheduler
             self.parallel_controller = ProcessParallelController(
                 self.config,
                 self.evaluation_file,
                 self.database,
                 self.evolution_tracer,
-                file_suffix=self.config.file_suffix,
-                island_selector=self.island_selector,
-                log_file=getattr(self, "_log_file", None),
-                run_id=self.run_id,
+                **parallel_kwargs,
             )
 
             # Set up signal handlers for graceful shutdown
@@ -638,6 +654,12 @@ class OpenEvolve:
         # Save the database
         self.database.save(checkpoint_path, iteration)
 
+        # Save adaptive bandit scheduler state when enabled
+        if self.bandit_scheduler is not None:
+            bandit_state_path = os.path.join(checkpoint_path, "bandit_state.json")
+            self.bandit_scheduler.save_state(bandit_state_path)
+            logger.info(f"Saved adaptive bandit state to {bandit_state_path}")
+
         # Save the best program found so far
         best_program = None
         if self.database.best_program_id:
@@ -687,7 +709,32 @@ class OpenEvolve:
 
         logger.info(f"Loading checkpoint from {checkpoint_path}")
         self.database.load(checkpoint_path)
+
+        # Restore adaptive bandit scheduler state when present. Old checkpoints
+        # without bandit_state.json load cleanly and start from the configured seed.
+        if self.bandit_scheduler is not None:
+            bandit_state_path = os.path.join(checkpoint_path, "bandit_state.json")
+            if os.path.exists(bandit_state_path):
+                try:
+                    self.bandit_scheduler.load_state(bandit_state_path)
+                except Exception as e:
+                    raise ValueError(
+                        f"Invalid checkpoint bandit state at {bandit_state_path}: {e}"
+                    ) from e
+                logger.info(
+                    f"Loaded adaptive bandit state from {bandit_state_path} "
+                    f"(updates={self.bandit_scheduler.total_updates})"
+                )
+            else:
+                logger.info("Checkpoint has no bandit_state.json; starting adaptive ensemble fresh")
+
         logger.info(f"Checkpoint loaded successfully (iteration {self.database.last_iteration})")
+
+    def get_bandit_stats(self) -> Optional[Dict[str, Any]]:
+        """Return current adaptive bandit scheduler statistics, or None if disabled."""
+        if self.bandit_scheduler is None:
+            return None
+        return self.bandit_scheduler.get_summary()
 
     async def _run_evolution_with_checkpoints(
         self, start_iteration: int, max_iterations: int, target_score: Optional[float]
