@@ -485,7 +485,8 @@ def apply_diff_blocks(original_text: str, diff_blocks: List[Tuple[str, str]]) ->
     if not diff_blocks:
         return original_text, 0
 
-    raw_lines = _split_lines_keepends(original_text)
+    # An empty text is one empty line, which an empty SEARCH section fills
+    raw_lines = _split_lines_keepends(original_text) or [""]
     lines = [line.rstrip("\r\n") for line in raw_lines]
     default_eol = "\r\n" if "\r\n" in original_text else "\n"
     applied = 0
