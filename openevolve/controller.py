@@ -487,6 +487,7 @@ class OpenEvolve:
             self.evaluator.close()
 
         # Initialize improved parallel processing
+        previous_signal_handlers = {}
         try:
             if target_score is not None:
                 best = self.database.get_best_program()
@@ -523,8 +524,8 @@ class OpenEvolve:
             # Library callers can run evolution in a thread pool. Python allows
             # only the main thread to install process signal handlers.
             if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, signal_handler)
-                signal.signal(signal.SIGTERM, signal_handler)
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    previous_signal_handlers[signum] = signal.signal(signum, signal_handler)
 
             self.parallel_controller.start()
 
@@ -557,7 +558,13 @@ class OpenEvolve:
             # Clean up parallel processing resources
             if self.parallel_controller:
                 self.parallel_controller.stop()
-                self.parallel_controller = None
+
+            # The handlers above belong to this run, so give the caller its own ones back.
+            # None stands for a handler that was not installed from Python
+            for signum, handler in previous_signal_handlers.items():
+                if handler is not None:
+                    signal.signal(signum, handler)
+            self.parallel_controller = None
 
             # Close evolution tracer
             if self.evolution_tracer:
