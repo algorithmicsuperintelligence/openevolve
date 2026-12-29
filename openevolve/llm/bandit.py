@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -279,13 +280,16 @@ class BanditEnsembleScheduler:
             sanitized = min(1.0, max(0.0, sanitized))
 
         gamma = self.config.discount_factor
+        one_minus_gamma = 1.0 - gamma
         a0 = self.config.prior_alpha
         b0 = self.config.prior_beta
         for i in self.active_indices:
             self.discounted_counts[i] *= gamma
             self.discounted_reward_sums[i] *= gamma
-            self.alphas[i] = a0 + gamma * (self.alphas[i] - a0)
-            self.betas[i] = b0 + gamma * (self.betas[i] - b0)
+            # Convex-combination decay avoids floating-point cancellation when a
+            # checkpoint is resumed with a larger prior_alpha / prior_beta.
+            self.alphas[i] = one_minus_gamma * a0 + gamma * self.alphas[i]
+            self.betas[i] = one_minus_gamma * b0 + gamma * self.betas[i]
 
         self.discounted_counts[arm_index] += 1.0
         self.discounted_reward_sums[arm_index] += sanitized
@@ -573,11 +577,21 @@ class BanditEnsembleScheduler:
         self._rng.setstate(rng_state)
 
     def save_state(self, path: Union[str, os.PathLike]) -> None:
-        """Write scheduler state as strict JSON (rejecting NaN/Infinity)."""
+        """Atomically write scheduler state as strict JSON (rejecting NaN/Infinity)."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(self.get_state(), f, indent=2, allow_nan=False)
+        payload = json.dumps(self.get_state(), indent=2, allow_nan=False)
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".bandit_state_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     def load_state(self, path: Union[str, os.PathLike]) -> None:
         """Load and validate scheduler state from a JSON file."""

@@ -195,7 +195,13 @@ class OpenEvolve:
         if self.config.random_seed is not None:
             self.config.database.random_seed = self.config.random_seed
 
-        self.config.database.novelty_llm = self.llm_ensemble
+        # Keep parent-side novelty checks isolated from the adaptive bandit scheduler
+        # so novelty-judge LLM calls never mutate arm selection counts or bandit RNG,
+        # matching worker-side _worker_novelty_llm (which is also a static ensemble).
+        if self.bandit_scheduler is not None:
+            self.config.database.novelty_llm = LLMEnsemble(self.config.llm.models)
+        else:
+            self.config.database.novelty_llm = self.llm_ensemble
         self.database = ProgramDatabase(
             self.config.database, population_strategy=population_strategy
         )

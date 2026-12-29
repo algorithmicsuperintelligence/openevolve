@@ -152,7 +152,7 @@ def _make_models(weights=(0.5, 0.5), names=None, seed=42):
             random_seed=seed,
             init_client=lambda cfg: _RecordingMockLLM(cfg.name, "ok"),
         )
-        for name, weight in zip(names, weights)
+        for name, weight in zip(names, weights, strict=True)
     ]
 
 
@@ -665,6 +665,47 @@ class TestCheckpointStatePersistence(unittest.TestCase):
                 self.assertEqual(orig_picks, restored_picks)
                 self.assertEqual(orig.get_state(), restored.get_state())
 
+    def test_thompson_resume_with_larger_prior_avoids_cancellation(self):
+        """Resuming with a much larger prior must not suffer cancellation to <= 0."""
+        models = _make_models((0.5, 0.5), names=["m0", "m1"])
+        small_prior_cfg = AdaptiveEnsembleConfig(
+            strategy="discounted_thompson",
+            discount_factor=0.95,
+            prior_alpha=0.1,
+            prior_beta=0.1,
+            warmup_pulls_per_model=0,
+            seed=19,
+        )
+        orig = BanditEnsembleScheduler(models, small_prior_cfg)
+        orig.update(0, 0.9)
+        orig.update(1, 0.1)
+        saved = orig.get_state()
+
+        for gamma in (1.0, 0.95):
+            with self.subTest(discount_factor=gamma):
+                large_prior_cfg = AdaptiveEnsembleConfig(
+                    strategy="discounted_thompson",
+                    discount_factor=gamma,
+                    prior_alpha=1e16,
+                    prior_beta=1e16,
+                    warmup_pulls_per_model=0,
+                    seed=19,
+                )
+                resumed = BanditEnsembleScheduler(models, large_prior_cfg)
+                resumed.set_state(saved)
+                resumed.update(0, 0.5)
+                resumed.update(1, 0.2)
+                for idx in resumed.active_indices:
+                    self.assertGreater(resumed.alphas[idx], 0.0)
+                    self.assertGreater(resumed.betas[idx], 0.0)
+                    self.assertTrue(math.isfinite(resumed.alphas[idx]))
+                    self.assertTrue(math.isfinite(resumed.betas[idx]))
+                # Must sample cleanly without betavariate ValueError
+                for _ in range(10):
+                    arm = resumed.select_arm()
+                    self.assertIn(arm, (0, 1))
+                self.assertAlmostEqual(sum(resumed.get_selection_probabilities()), 1.0, places=9)
+
     def test_corrupt_state_rejected_atomically(self):
         models = _make_models((0.5, 0.5), names=["m0", "m1"])
         cfg = AdaptiveEnsembleConfig(strategy="discounted_thompson", seed=7)
@@ -1055,6 +1096,89 @@ class TestEndToEndControllerAndProcessParallel(unittest.TestCase):
         self.assertEqual(stats2["total_updates"], 2)
         self.assertTrue(all(a["mean_reward"] == 0.0 for a in stats2["arms"]))
         self.assertEqual(ppc2._pending_bandit_info, {})
+
+    def test_novelty_llm_calls_do_not_mutate_bandit_scheduler(self):
+        """Parent-side novelty checks must never touch adaptive bandit state or RNG."""
+        from openevolve.database import llm_judge_novelty
+
+        def _novel_factory(model_cfg: LLMModelConfig) -> LLMInterface:
+            return _RecordingMockLLM(model_cfg.name, "NOVEL\nMeaningfully different.")
+
+        p1 = Program(id="p1", code="x = 1", language="python", metrics={"combined_score": 0.1})
+        p2 = Program(id="p2", code="x = 2", language="python", metrics={"combined_score": 0.2})
+
+        for strategy in ("discounted_ucb1", "discounted_thompson"):
+            with self.subTest(strategy=strategy):
+                models = [
+                    LLMModelConfig(name="m0", weight=0.5, init_client=_novel_factory),
+                    LLMModelConfig(name="m1", weight=0.5, init_client=_novel_factory),
+                ]
+                cfg = Config(
+                    random_seed=42,
+                    llm=LLMConfig(
+                        models=models,
+                        evaluator_models=models,
+                        adaptive_ensemble=AdaptiveEnsembleConfig(
+                            strategy=strategy,
+                            discount_factor=0.95,
+                            min_weight=0.05,
+                            warmup_pulls_per_model=2,
+                            seed=77,
+                        ),
+                    ),
+                    database=DatabaseConfig(num_islands=1, in_memory=True, random_seed=42),
+                )
+                ctrl = OpenEvolve(
+                    initial_program_path=self.program_path,
+                    evaluation_file=self.eval_path,
+                    config=cfg,
+                    output_dir=os.path.join(self.tmp_dir, f"novelty_{strategy}"),
+                )
+                try:
+                    self.assertIsNotNone(ctrl.bandit_scheduler)
+                    self.assertIsNot(ctrl.database.novelty_llm, ctrl.llm_ensemble)
+                    self.assertIsNone(ctrl.database.novelty_llm.bandit_scheduler)
+
+                    state_before = ctrl.bandit_scheduler.get_state()
+
+                    # Direct synchronous novelty check
+                    self.assertTrue(llm_judge_novelty(p1, p2, ctrl.database.novelty_llm))
+
+                    # Novelty check inside an active event loop (ThreadPoolExecutor branch)
+                    async def _check_in_loop(novelty_llm: Any) -> bool:
+                        return llm_judge_novelty(p1, p2, novelty_llm)
+
+                    self.assertTrue(asyncio.run(_check_in_loop(ctrl.database.novelty_llm)))
+
+                    # Bandit state (selected_counts, total_selections, total_updates, RNG)
+                    # must remain completely untouched
+                    self.assertEqual(ctrl.bandit_scheduler.get_state(), state_before)
+                    self.assertEqual(ctrl.bandit_scheduler.selected_counts, [0, 0])
+                    self.assertEqual(ctrl.bandit_scheduler.total_selections, 0)
+                    self.assertEqual(ctrl.bandit_scheduler.total_updates, 0)
+                finally:
+                    ctrl.close()
+
+        # Static default preserves legacy novelty_llm identity
+        static_models = [
+            LLMModelConfig(name="m0", weight=0.5, init_client=_novel_factory),
+            LLMModelConfig(name="m1", weight=0.5, init_client=_novel_factory),
+        ]
+        static_ctrl = OpenEvolve(
+            initial_program_path=self.program_path,
+            evaluation_file=self.eval_path,
+            config=Config(
+                random_seed=42,
+                llm=LLMConfig(models=static_models, evaluator_models=static_models),
+                database=DatabaseConfig(num_islands=1, in_memory=True, random_seed=42),
+            ),
+            output_dir=os.path.join(self.tmp_dir, "novelty_static"),
+        )
+        try:
+            self.assertIsNone(static_ctrl.bandit_scheduler)
+            self.assertIs(static_ctrl.database.novelty_llm, static_ctrl.llm_ensemble)
+        finally:
+            static_ctrl.close()
 
 
 if __name__ == "__main__":

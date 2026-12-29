@@ -122,8 +122,9 @@ llm:
 - **Observability:** arm allocation summaries are logged at checkpoints and run
   completion, recorded in evolution trace metadata (`bandit_arm_index`,
   `bandit_reward`, `bandit_selection_probabilities`), and exposed via
-  `get_bandit_stats()`. Evaluator judge models (`llm.evaluator_models`) are not
-  affected and remain static.
+  `get_bandit_stats()`. Evaluator judge models (`llm.evaluator_models`) and
+  novelty-judge checks (`database.novelty_llm`) remain static and do not mutate
+  adaptive bandit state.
 
 ## Run-level token budget
 
