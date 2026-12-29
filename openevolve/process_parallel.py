@@ -9,21 +9,25 @@ import multiprocessing as mp
 import pickle
 import random
 import signal
+import threading
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
 from numbers import Integral
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
-from openevolve.config import Config, validate_result_timeout
+from openevolve.config import AdaptiveEnsembleConfig, Config, validate_result_timeout
 from openevolve.database import Program, ProgramDatabase
+from openevolve.llm.bandit import BanditEnsembleScheduler, compute_bandit_reward
 from openevolve.llm.ensemble import add_usage, take_usage
 from openevolve.selection import IslandSelectionContext, IslandSelector, IslandState
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
+    fits_in_float,
     get_fitness_score,
     is_failed_evaluation,
     safe_numeric_average,
@@ -91,6 +95,9 @@ class SerializableResult:
     # Counted as an expected rejection (like database.add returning None), not as
     # an evaluation failure, so it must not flip produced_no_candidates.
     rejected_pre_eval: bool = False
+    # Index into llm.models selected for proposal generation, and LLM call duration (s)
+    llm_model_index: Optional[int] = None
+    llm_latency: Optional[float] = None
 
 
 EVOLUTION_MODE_DIFF = "diff"
@@ -133,9 +140,10 @@ def estimate_result_timeout(
     the batching in run_evolution), and the first result of a wave may have to
     wait out the previous wave.
 
-    This is an estimate, not a promise: custom clients, manual mode, embedding
-    requests and multi-stage cascades are outside it. Anything past it is
-    treated as a stalled worker, not a slow model.
+    This is an estimate, not a promise: custom clients, embedding requests and
+    multi-stage cascades are outside it. Anything past it is treated as a
+    stalled worker, not a slow model. Manual mode does not use it, because a
+    person can take any time to answer.
     """
     llm = config.llm
     gen_models = [m for m in llm.models if (m.weight or 0.0) > 0]
@@ -250,6 +258,9 @@ def _worker_init(
     llm_dict = config_dict["llm"].copy()
     llm_dict["models"] = models
     llm_dict["evaluator_models"] = evaluator_models
+    adaptive_dict = llm_dict.get("adaptive_ensemble")
+    if isinstance(adaptive_dict, dict):
+        llm_dict["adaptive_ensemble"] = AdaptiveEnsembleConfig(**adaptive_dict)
     llm_config = LLMConfig(**llm_dict)
 
     # Create other configs
@@ -561,6 +572,8 @@ def _run_iteration(
 
         iteration_start = time.time()
         llm_response = None
+        selected_model_index = db_snapshot.get("selected_model_index")
+        llm_latency: Optional[float] = None
 
         def _reject(error: str) -> SerializableResult:
             """A failed iteration that still carries what the LLM was asked and answered"""
@@ -575,20 +588,31 @@ def _run_iteration(
                 llm_response=llm_response,
                 parent_id=parent.id,
                 target_island=db_snapshot.get("sampling_island"),
+                llm_model_index=getattr(
+                    _worker_llm_ensemble, "last_model_index", selected_model_index
+                ),
+                llm_latency=llm_latency,
             )
 
         # Generate code modification (sync wrapper for async)
+        llm_start = time.monotonic()
         try:
+            gen_kwargs = (
+                {"model_index": selected_model_index} if selected_model_index is not None else {}
+            )
             llm_response = _run_worker_async(
                 _worker_llm_ensemble.generate_with_context(
                     system_message=prompt["system"],
                     messages=[{"role": "user", "content": prompt["user"]}],
+                    **gen_kwargs,
                 )
             )
+            llm_latency = time.monotonic() - llm_start
             token_usage = getattr(_worker_llm_ensemble, "last_usage", None)
             if token_usage:
                 usage_by_source["proposal"] = token_usage
         except Exception as e:
+            llm_latency = time.monotonic() - llm_start
             logger.error(f"LLM generation failed: {e}")
             return _reject(error=f"LLM generation failed: {str(e)}")
 
@@ -614,7 +638,7 @@ def _run_iteration(
 
             if _worker_config.prompt.programs_as_changes_description:
                 try:
-                    code_blocks, desc_blocks, _unmatched = split_diffs_by_target(
+                    code_blocks, desc_blocks, unmatched = split_diffs_by_target(
                         diff_blocks,
                         code_text=parent.code,
                         changes_description_text=parent_changes_desc,
@@ -635,6 +659,21 @@ def _run_iteration(
                 ):
                     return _reject(
                         error="changes_description was not updated or empty, program is discarded"
+                    )
+
+                # The new description must not claim a code change that was not made
+                if child_code == parent.code:
+                    error = "Diff did not change the parent program"
+                    if unmatched:
+                        error += (
+                            f" ({len(unmatched)} of {len(diff_blocks)} SEARCH block(s) matched "
+                            "neither the program nor its changes_description)"
+                        )
+                    return _reject(error=error)
+                if unmatched:
+                    logger.warning(
+                        f"Iteration {iteration}: {len(unmatched)} of {len(diff_blocks)} SEARCH "
+                        "block(s) matched neither the parent program nor its changes_description"
                     )
 
                 changes_summary = format_diff_summary(
@@ -777,6 +816,8 @@ def _run_iteration(
             target_island=target_island,
             token_usage=token_usage,
             usage_by_source=usage_by_source,
+            llm_model_index=getattr(_worker_llm_ensemble, "last_model_index", selected_model_index),
+            llm_latency=llm_latency,
         )
 
     except Exception as e:
@@ -810,13 +851,27 @@ def _wait_for_processes(processes: tuple[mp.Process, ...], timeout: float) -> li
     return alive
 
 
-def _terminate_process_pool(executor: ProcessPoolExecutor) -> None:
+def _terminate_process_pool(executor: ProcessPoolExecutor, with_children: bool = False) -> None:
     """Cancel queued work and ensure all process-pool workers have exited."""
     # Python < 3.14 has no public force-shutdown API. Capture only this
     # executor's workers before shutdown clears its private process mapping.
     process_map = getattr(executor, "_processes", None) or {}
     processes = tuple(process_map.copy().values())
     terminate_workers = getattr(executor, "terminate_workers", None)
+
+    if with_children:
+        import psutil
+
+        from openevolve.evaluation_process import end_processes
+
+        # Before the rest, or the pool replaces a worker that ends in the meantime
+        executor.shutdown(wait=False, cancel_futures=True)
+        workers = []
+        for process in processes:
+            with suppress(psutil.NoSuchProcess):
+                if process.is_alive():
+                    workers.append(psutil.Process(process.pid))
+        end_processes(*workers)
 
     if callable(terminate_workers):
         terminate_workers()
@@ -859,8 +914,9 @@ def meets_target_score(metrics: Dict[str, Any], target_score: Optional[float]) -
     return (
         isinstance(score, (int, float))
         and not isinstance(score, bool)
-        and math.isfinite(float(score))
-        and float(score) >= target_score
+        # An int can be too large for float(), but it still compares exactly.
+        and abs(score) < math.inf
+        and score >= target_score
     )
 
 
@@ -910,6 +966,7 @@ class ProcessParallelController:
         island_selector: Optional[IslandSelector] = None,
         log_file: Optional[str] = None,
         run_id: Optional[str] = None,
+        bandit_scheduler: Optional[BanditEnsembleScheduler] = None,
     ):
         self.config = config
         self.evaluation_file = evaluation_file
@@ -920,8 +977,35 @@ class ProcessParallelController:
         self.log_file = log_file
         self.run_id = run_id
 
+        if bandit_scheduler is not None:
+            self.bandit_scheduler: Optional[BanditEnsembleScheduler] = bandit_scheduler
+        elif (
+            config.llm.adaptive_ensemble is not None
+            and config.llm.adaptive_ensemble.is_enabled
+            and config.llm.models
+        ):
+            fallback_seed = (
+                config.llm.models[0].random_seed
+                if config.llm.models[0].random_seed is not None
+                else (
+                    config.llm.random_seed
+                    if config.llm.random_seed is not None
+                    else config.random_seed
+                )
+            )
+            self.bandit_scheduler = BanditEnsembleScheduler(
+                config.llm.models,
+                config.llm.adaptive_ensemble,
+                fallback_seed=fallback_seed,
+            )
+        else:
+            self.bandit_scheduler = None
+        # Maps in-flight iteration -> (selected_model_index, parent_fitness_score)
+        self._pending_bandit_info: Dict[int, Tuple[int, Optional[float]]] = {}
+
         self.executor: Optional[ProcessPoolExecutor] = None
-        self.shutdown_event = mp.Event()
+        # Not mp.Event(): its set() in a signal handler waits forever for an interrupted is_set()
+        self.shutdown_event = threading.Event()
         self.early_stopping_triggered = False
 
         # Per-run outcome counters, reset by run_evolution (issue #288)
@@ -972,6 +1056,11 @@ class ProcessParallelController:
                     "timeout": config.llm.timeout,
                     "retries": config.llm.retries,
                     "retry_delay": config.llm.retry_delay,
+                    "adaptive_ensemble": (
+                        asdict(config.llm.adaptive_ensemble)
+                        if config.llm.adaptive_ensemble is not None
+                        else None
+                    ),
                 },
                 "prompt": asdict(config.prompt),
                 "database": asdict(config.database),
@@ -1022,7 +1111,8 @@ class ProcessParallelController:
         executor = self.executor
         self.executor = None
         if executor:
-            _terminate_process_pool(executor)
+            isolated = self.config.evaluator.isolation == "process"
+            _terminate_process_pool(executor, with_children=isolated)
 
         logger.info("Stopped process pool")
 
@@ -1115,8 +1205,16 @@ class ProcessParallelController:
         else:
             logger.info("Checkpointing new best solution at iteration %d", iteration)
         self.database.log_island_status()
+        if self.bandit_scheduler is not None:
+            logger.info(self.bandit_scheduler.format_status())
         if callback:
             callback(iteration)
+
+    def get_bandit_stats(self) -> Optional[Dict[str, Any]]:
+        """Return current adaptive bandit statistics, or None when disabled."""
+        if self.bandit_scheduler is None:
+            return None
+        return self.bandit_scheduler.get_summary()
 
     async def run_evolution(
         self,
@@ -1134,6 +1232,7 @@ class ProcessParallelController:
         usage = self.database.token_usage
         usage_by_source = self.database.token_usage_by_source
         self.last_processed_iteration = start_iteration - 1
+        self._pending_bandit_info = {}
         self.token_budget_exhausted = limit is not None and usage["total_tokens"] >= limit
         if limit is not None:
             if self.database.legacy_token_usage:
@@ -1163,6 +1262,11 @@ class ProcessParallelController:
             # and a non-finite deadline would restore the original hang.
             result_timeout_seconds = validate_result_timeout(self.config.evaluator.result_timeout)
             result_timeout_source = "evaluator.result_timeout override"
+        elif self.config.llm.manual_mode:
+            # A person answers each LLM call, so there is no time after which
+            # an iteration must be stuck.
+            result_timeout_seconds = math.inf
+            result_timeout_source = "manual mode"
         else:
             result_timeout_seconds = estimate_result_timeout(
                 self.config, self.num_workers, self.num_islands, max_iterations
@@ -1173,10 +1277,13 @@ class ProcessParallelController:
                     "and the llm timeout/retry settings"
                 )
             result_timeout_source = "derived watchdog estimate"
-        logger.info(
-            f"Result deadline: {result_timeout_seconds:g}s per iteration "
-            f"({result_timeout_source})"
-        )
+        if math.isinf(result_timeout_seconds):
+            logger.info(f"Result deadline: none ({result_timeout_source})")
+        else:
+            logger.info(
+                f"Result deadline: {result_timeout_seconds:g}s per iteration "
+                f"({result_timeout_source})"
+            )
 
         def _register(future: Optional[Future], iteration: int, island_id: int) -> None:
             if future is None:
@@ -1289,7 +1396,43 @@ class ProcessParallelController:
             self.last_processed_iteration = max(self.last_processed_iteration, completed_iteration)
             future = pending_futures.pop(completed_iteration)
             future_deadlines.pop(completed_iteration, None)
+            bandit_info = self._pending_bandit_info.pop(completed_iteration, None)
+            bandit_updated = False
+            bandit_reward: Optional[float] = None
             checkpoint_checked = False
+
+            def _record_bandit(
+                *,
+                valid: bool,
+                child_score: Optional[float] = None,
+                total_tokens: Optional[int] = None,
+                latency_seconds: Optional[float] = None,
+                _info: Optional[Tuple[int, Optional[float]]] = bandit_info,
+                _iter: int = completed_iteration,
+            ) -> Optional[float]:
+                nonlocal bandit_updated, bandit_reward
+                if self.bandit_scheduler is None or _info is None or bandit_updated:
+                    return bandit_reward
+                arm_idx, parent_score = _info
+                reward = compute_bandit_reward(
+                    valid=valid,
+                    parent_score=parent_score,
+                    child_score=child_score,
+                    config=self.bandit_scheduler.config,
+                    total_tokens=total_tokens,
+                    latency_seconds=latency_seconds,
+                )
+                bandit_reward = self.bandit_scheduler.update(arm_idx, reward)
+                bandit_updated = True
+                logger.debug(
+                    "Adaptive ensemble update (iter=%d, arm=%d/%s, valid=%s, reward=%.4f)",
+                    _iter,
+                    arm_idx,
+                    self.bandit_scheduler.model_names[arm_idx],
+                    valid,
+                    bandit_reward,
+                )
+                return bandit_reward
 
             reported_total = None
             try:
@@ -1316,8 +1459,31 @@ class ProcessParallelController:
                     tt = result.token_usage.get("total_tokens", 0)
                     token_str = f" | tokens: {tt} (prompt: {pt}, completion: {ct})"
 
+                proposal_usage = (
+                    result.usage_by_source.get("proposal")
+                    if isinstance(result.usage_by_source, dict)
+                    else None
+                )
+                if not isinstance(proposal_usage, dict):
+                    proposal_usage = (
+                        result.token_usage if isinstance(result.token_usage, dict) else None
+                    )
+                proposal_tokens = (
+                    proposal_usage.get("total_tokens") if isinstance(proposal_usage, dict) else None
+                )
+                proposal_latency = (
+                    result.llm_latency
+                    if getattr(result, "llm_latency", None) is not None
+                    else result.iteration_time
+                )
+
                 pre_rejected = getattr(result, "rejected_pre_eval", False)
                 if result.error and not pre_rejected:
+                    _record_bandit(
+                        valid=False,
+                        total_tokens=proposal_tokens,
+                        latency_seconds=proposal_latency,
+                    )
                     self.last_iteration_error = result.error
                     if result.error.startswith("Generated code exceeds maximum length"):
                         length_rejected_iterations += 1
@@ -1338,6 +1504,11 @@ class ProcessParallelController:
                             island_id=result.target_island,
                         )
                 elif pre_rejected:
+                    _record_bandit(
+                        valid=False,
+                        total_tokens=proposal_tokens,
+                        latency_seconds=proposal_latency,
+                    )
                     # Expected outcome of the pre-evaluation novelty check: the
                     # candidate was generated but not novel enough to evaluate.
                     pre_eval_rejected_iterations += 1
@@ -1369,6 +1540,22 @@ class ProcessParallelController:
                     if admitted_id is None:
                         raise _CandidateRejected(child_program.id)
 
+                    eval_failed = _is_failed_program_metrics(child_program.metrics)
+                    child_score = (
+                        None
+                        if eval_failed
+                        else get_fitness_score(
+                            child_program.metrics,
+                            self.config.database.feature_dimensions,
+                        )
+                    )
+                    _record_bandit(
+                        valid=not eval_failed,
+                        child_score=child_score,
+                        total_tokens=proposal_tokens,
+                        latency_seconds=proposal_latency,
+                    )
+
                     # Store artifacts
                     if result.artifacts:
                         self.database.store_artifacts(child_program.id, result.artifacts)
@@ -1395,6 +1582,20 @@ class ProcessParallelController:
                                 "island", self.database.current_island
                             )
 
+                            trace_metadata: Dict[str, Any] = {
+                                "iteration_time": result.iteration_time,
+                                "changes": child_program.metadata.get("changes", ""),
+                                "token_usage": result.token_usage,
+                                "evolution_mode": result.evolution_mode,
+                                "llm_model": child_program.metadata.get("llm_model"),
+                            }
+                            if self.bandit_scheduler is not None and bandit_info is not None:
+                                trace_metadata["bandit_arm_index"] = bandit_info[0]
+                                trace_metadata["bandit_reward"] = bandit_reward
+                                trace_metadata["bandit_selection_probabilities"] = (
+                                    self.bandit_scheduler.get_selection_probabilities()
+                                )
+
                             self.evolution_tracer.log_trace(
                                 iteration=completed_iteration,
                                 parent_program=parent_program,
@@ -1403,13 +1604,7 @@ class ProcessParallelController:
                                 llm_response=result.llm_response,
                                 artifacts=result.artifacts,
                                 island_id=island_id,
-                                metadata={
-                                    "iteration_time": result.iteration_time,
-                                    "changes": child_program.metadata.get("changes", ""),
-                                    "token_usage": result.token_usage,
-                                    "evolution_mode": result.evolution_mode,
-                                    "llm_model": child_program.metadata.get("llm_model"),
-                                },
+                                metadata=trace_metadata,
                             )
 
                     # Log prompts
@@ -1532,12 +1727,7 @@ class ProcessParallelController:
                             # Verify score is numeric: exclude boolean flags and non-finite
                             # values from improvement calculations to prevent corrupted
                             # convergence tracking.
-                            if (
-                                current_score is not None
-                                and isinstance(current_score, (int, float))
-                                and not isinstance(current_score, bool)
-                                and math.isfinite(current_score)
-                            ):
+                            if fits_in_float(current_score) and math.isfinite(current_score):
                                 # Check for improvement
                                 if self.config.early_stopping_patience > 0:
                                     improvement = current_score - best_score
@@ -1581,10 +1771,12 @@ class ProcessParallelController:
                                         break
 
             except _CandidateRejected as rejected:
+                _record_bandit(valid=False)
                 logger.info("Database rejected program %s", rejected)
             except FutureTimeoutError as e:
                 if getattr(e, "_openevolve_strategy_error", False):
                     raise
+                _record_bandit(valid=False)
                 self.last_iteration_error = f"Iteration timed out after {timeout_seconds:g}s"
                 logger.error(
                     f"⏰ Iteration {completed_iteration} timed out after "
@@ -1603,6 +1795,7 @@ class ProcessParallelController:
             except Exception as e:
                 if getattr(e, "_openevolve_strategy_error", False):
                     raise
+                _record_bandit(valid=False)
                 self.last_iteration_error = str(e)
                 logger.error(f"Error processing result from iteration {completed_iteration}: {e}")
                 if self.evolution_tracer:
@@ -1612,6 +1805,10 @@ class ProcessParallelController:
             finally:
                 if type(reported_total) is not int or reported_total < 0:
                     missing_usage += 1
+
+            # Defensive fallback for any empty result that neither errored nor produced a child
+            if not bandit_updated:
+                _record_bandit(valid=False)
 
             # An iteration that failed, timed out or was rejected still counts towards
             # checkpoint_interval. Otherwise a failure on the interval skips that checkpoint.
@@ -1733,6 +1930,9 @@ class ProcessParallelController:
                 "not evaluated (compute saved)."
             )
 
+        if self.bandit_scheduler is not None:
+            logger.info(self.bandit_scheduler.format_status())
+
         return self.database.get_best_program()
 
     def _submit_iteration(
@@ -1757,6 +1957,18 @@ class ProcessParallelController:
             db_snapshot = self._create_database_snapshot(parent_id=parent.id)
             db_snapshot["sampling_island"] = target_island  # Mark which island this is for
 
+            selected_model_index: Optional[int] = None
+            parent_score: Optional[float] = None
+            if self.bandit_scheduler is not None:
+                selected_model_index = self.bandit_scheduler.select_arm()
+                db_snapshot["selected_model_index"] = selected_model_index
+                if parent.metrics and not _is_failed_program_metrics(parent.metrics):
+                    score = get_fitness_score(
+                        parent.metrics, self.config.database.feature_dimensions
+                    )
+                    if math.isfinite(score):
+                        parent_score = score
+
             # Submit to process pool
             future = self.executor.submit(
                 _run_iteration_worker,
@@ -1765,6 +1977,9 @@ class ProcessParallelController:
                 parent.id,
                 [insp.id for insp in inspirations],
             )
+
+            if self.bandit_scheduler is not None and selected_model_index is not None:
+                self._pending_bandit_info[iteration] = (selected_model_index, parent_score)
 
             return future
 

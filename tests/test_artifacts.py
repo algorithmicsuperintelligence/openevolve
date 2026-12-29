@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
+
 from openevolve.config import DatabaseConfig, EvaluatorConfig, PromptConfig
 from openevolve.database import Program, ProgramDatabase
 from openevolve.evaluation_result import EvaluationResult
@@ -98,6 +100,36 @@ class TestDatabaseArtifacts(unittest.TestCase):
 
         retrieved = self.database.get_artifacts(self.program.id)
         self.assertEqual(retrieved, artifacts)
+
+    def test_store_numpy_artifacts(self):
+        """Test that numpy payloads are stored inline as plain values"""
+        artifacts = {
+            "stderr": "residuals above tolerance",
+            "residuals": np.array([0.5, 1.5]),
+            "cases": [{"id": np.int64(3), "score": np.float32(0.25)}],
+        }
+
+        self.database.store_artifacts(self.program.id, artifacts)
+
+        self.assertEqual(
+            self.database.get_artifacts(self.program.id),
+            {
+                "stderr": "residuals above tolerance",
+                "residuals": [0.5, 1.5],
+                "cases": [{"id": 3, "score": 0.25}],
+            },
+        )
+
+    def test_store_large_numpy_artifact(self):
+        """Test that a large array goes to disk in full, not as numpy's shortened repr"""
+        values = np.arange(20000)
+
+        self.database.store_artifacts(self.program.id, {"values": values})
+
+        self.assertIsNone(self.program.artifacts_json)
+        self.assertEqual(
+            self.database.get_artifacts(self.program.id)["values"], str(values.tolist())
+        )
 
     def test_store_large_artifacts(self):
         """Test storing large artifacts to disk"""

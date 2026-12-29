@@ -56,13 +56,13 @@ class TestEvaluateNoveltyRule(unittest.TestCase):
 class TestDatabaseAdmitsPrecheckedProgram(unittest.TestCase):
     """A program screened pre-evaluation must not be judged again in add()."""
 
-    def _make_db(self, judge, embedding=None):
+    def _make_db(self, judge, embedding=None, num_islands=1):
         from unittest.mock import patch
 
         config = Config()
         config.database.in_memory = True
         config.database.db_path = None
-        config.database.num_islands = 1
+        config.database.num_islands = num_islands
         config.database.population_size = 5
         config.database.embedding_model = "text-embedding-3-small"
         config.database.similarity_threshold = 0.5
@@ -97,6 +97,52 @@ class TestDatabaseAdmitsPrecheckedProgram(unittest.TestCase):
         )
         self.assertEqual(admitted, "child")
         self.assertEqual(judge.calls, 0)
+
+    def _db_with_prechecked_program(self, judge, target_embedding):
+        """Two islands: a pre-checked program on island 0, one other program on island 1"""
+        db = self._make_db(judge, num_islands=2)
+        db.add(
+            Program(
+                id="evolved",
+                code="x = 1",
+                embedding=[1.0, 0.0],
+                metrics={"combined_score": 0.9},
+                metadata={"_novelty_prechecked": True},
+            ),
+            target_island=0,
+        )
+        db.add(
+            Program(
+                id="resident",
+                code="x = 2",
+                embedding=target_embedding,
+                metrics={"combined_score": 0.8},
+                metadata={"_novelty_prechecked": True, "migrant": True},
+            ),
+            target_island=1,
+        )
+        return db
+
+    def test_migrant_is_checked_against_its_new_island(self):
+        judge = _Judge("NOT_NOVEL")
+        db = self._db_with_prechecked_program(judge, target_embedding=[1.0, 0.0])
+
+        db.migrate_programs()
+
+        self.assertEqual(db.islands[1], {"resident"})
+        self.assertGreater(judge.calls, 0)
+
+    def test_admitted_migrant_is_visible_to_later_checks(self):
+        judge = _Judge("NOT_NOVEL")
+        db = self._db_with_prechecked_program(judge, target_embedding=[0.0, 1.0])
+
+        db.migrate_programs()
+
+        (migrant_id,) = db.islands[1] - {"resident"}
+        self.assertEqual(db.programs[migrant_id].embedding, [1.0, 0.0])
+        # The copy is on island 1 now, so a near-duplicate of it is not novel there.
+        duplicate = Program(id="duplicate", code="x = 1  # again", metrics={"combined_score": 0.9})
+        self.assertIsNone(db.add(duplicate, target_island=1))
 
     def test_without_flag_program_is_still_rejected(self):
         judge = _Judge("NOT_NOVEL")

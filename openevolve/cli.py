@@ -152,6 +152,11 @@ async def main_async() -> int:
         config.logger_prefix = args.logger_prefix
         print(f"Using logger prefix: {config.logger_prefix}")
 
+    # Apply log level CLI override. The OpenEvolve constructor and the worker processes
+    # read the level from the config
+    if args.log_level:
+        config.log_level = args.log_level
+
     # Create config object with command-line overrides
     if args.api_base or args.primary_model or args.secondary_model:
         # Apply command-line overrides

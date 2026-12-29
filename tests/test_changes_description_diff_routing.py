@@ -53,6 +53,32 @@ class TestChangesDescriptionWorkerRouting(_WorkerTestBase):
         self.assertEqual(self.evaluated_code(), "x = 2\ny = 1")
         self.assertEqual(result.child_program_dict["changes_description"], "New description")
 
+    def test_worker_rejects_new_description_when_code_diff_does_not_match(self):
+        response = (
+            "<<<<<<< SEARCH\nz = 99\n=======\nz = 100\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\nOld description\n=======\nRaised z to 100\n>>>>>>> REPLACE\n"
+        )
+        self.assert_rejected(
+            self._run(response),
+            "Diff did not change the parent program (1 of 2 SEARCH block(s) matched neither",
+        )
+
+    def test_worker_rejects_new_description_without_code_diff(self):
+        response = "<<<<<<< SEARCH\nOld description\n=======\nRaised x\n>>>>>>> REPLACE\n"
+        self.assert_rejected(self._run(response), "Diff did not change the parent program")
+
+    def test_worker_warns_when_only_some_code_diffs_match(self):
+        response = (
+            "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\nz = 99\n=======\nz = 100\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\nOld description\n=======\nRaised x\n>>>>>>> REPLACE\n"
+        )
+        with self.assertLogs("openevolve.process_parallel", "WARNING") as logs:
+            result = self._run(response)
+        self.assertIsNone(result.error)
+        self.assertEqual(self.evaluated_code(), "x = 2\ny = 1")
+        self.assertIn("1 of 3 SEARCH block(s) matched neither", logs.output[0])
+
     def test_worker_rejects_ambiguous_whitespace_match(self):
         self.snapshot["programs"]["parent"]["changes_description"] = "x = 1   "
         response = "<<<<<<< SEARCH\nx = 1\n=======\nx = 2\n>>>>>>> REPLACE\n"

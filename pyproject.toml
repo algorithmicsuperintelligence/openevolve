@@ -33,6 +33,7 @@ dependencies = [
     "flask",
     "dacite>=1.9.2",
     "cloudpickle>=2.0.0",
+    "psutil>=5.9.6",
 ]
 
 [project.optional-dependencies]

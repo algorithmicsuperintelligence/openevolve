@@ -217,6 +217,19 @@ class TestArgumentForwarding(CliTestCase):
         self.assertEqual(logging.getLogger("openevolve").level, logging.DEBUG)
         self.assertEqual(logging.getLogger().level, logging.DEBUG)
 
+    def test_log_level_reaches_config(self):
+        """Worker processes set up their logging from the config, not from the parent's loggers"""
+        path = self.write_config("log_level: INFO")
+        code, out, engine_class = self.run_cli("--config", path, "--log-level", "ERROR")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.passed_config(engine_class).log_level, "ERROR")
+
+    def test_log_level_defaults_to_config_file(self):
+        path = self.write_config("log_level: WARNING")
+        code, out, engine_class = self.run_cli("--config", path)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.passed_config(engine_class).log_level, "WARNING")
+
     def test_checkpoint_resume(self):
         checkpoint = os.path.join(self.root, "checkpoints", "checkpoint_7")
         os.makedirs(checkpoint)

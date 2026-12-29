@@ -11,6 +11,7 @@ from openevolve.config import PromptConfig
 from openevolve.prompt.templates import TemplateManager
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
+    fits_in_float,
     format_feature_coordinates,
     get_fitness_score,
     safe_numeric_average,
@@ -215,7 +216,7 @@ class PromptSampler:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 try:
                     formatted_parts.append(f"- {name}: {value:.4f}")
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     formatted_parts.append(f"- {name}: {value}")
             else:
                 formatted_parts.append(f"- {name}: {value}")
@@ -319,7 +320,7 @@ class PromptSampler:
                 elif isinstance(value, (int, float)):
                     try:
                         performance_parts.append(f"{name}: {value:.4f}")
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         performance_parts.append(f"{name}: {value}")
                 else:
                     performance_parts.append(f"{name}: {value}")
@@ -410,7 +411,7 @@ class PromptSampler:
                                 self.template_manager.get_fragment("top_program_metrics_prefix")
                                 + f" {name} ({value:.4f})"
                             )
-                        except (ValueError, TypeError):
+                        except (ValueError, TypeError, OverflowError):
                             key_features.append(
                                 self.template_manager.get_fragment("top_program_metrics_prefix")
                                 + f" {name} ({value})"
@@ -638,11 +639,7 @@ class PromptSampler:
         # Analyze metrics for standout characteristics
         metrics = program.get("metrics", {})
         for metric_name, value in metrics.items():
-            if (
-                isinstance(value, (int, float))
-                and not isinstance(value, bool)
-                and not math.isnan(float(value))
-            ):
+            if fits_in_float(value) and not math.isnan(value):
                 if value >= 0.9:
                     features.append(
                         self.template_manager.get_fragment(

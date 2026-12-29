@@ -27,7 +27,7 @@ def format_metrics_safe(metrics: Dict[str, Any]) -> str:
             try:
                 # Only apply float formatting to numeric values
                 formatted_parts.append(f"{name}={value:.4f}")
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 # Fallback to string representation if formatting fails
                 formatted_parts.append(f"{name}={value}")
         else:
@@ -65,7 +65,7 @@ def format_improvement_safe(parent_metrics: Dict[str, Any], child_metrics: Dict[
                 try:
                     diff = child_value - parent_value
                     improvement_parts.append(f"{metric}={diff:+.4f}")
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     # Skip non-numeric comparisons
                     continue
 

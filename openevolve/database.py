@@ -32,7 +32,11 @@ from openevolve.population import (
     ProgramState,
 )
 from openevolve.utils.code_utils import calculate_edit_distance
-from openevolve.utils.metrics_utils import get_fitness_score, safe_numeric_average
+from openevolve.utils.metrics_utils import (
+    fits_in_float,
+    get_fitness_score,
+    safe_numeric_average,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +74,6 @@ def _safe_avg_metrics(metrics: Dict[str, Any]) -> float:
             if not math.isnan(fval):
                 numeric_values.append(fval)
     return sum(numeric_values) / max(1, len(numeric_values)) if numeric_values else 0.0
-
-
-def _is_number(value: Any) -> bool:
-    """True for an int or float; a bool flag, None or a string is not a score"""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _copy_field_value(value: Any) -> Any:
@@ -1605,7 +1604,7 @@ class ProgramDatabase:
             # Log the change
             old_score = current_best.metrics.get("combined_score")
             new_score = program.metrics.get("combined_score")
-            if _is_number(old_score) and _is_number(new_score):
+            if fits_in_float(old_score) and fits_in_float(new_score):
                 score_diff = new_score - old_score
                 logger.info(
                     f"New best program {program.id} replaces {old_id} (combined_score: {old_score:.4f} → {new_score:.4f}, +{score_diff:.4f})"
@@ -1651,7 +1650,7 @@ class ProgramDatabase:
             # Log the change
             old_score = current_island_best.metrics.get("combined_score")
             new_score = program.metrics.get("combined_score")
-            if _is_number(old_score) and _is_number(new_score):
+            if fits_in_float(old_score) and fits_in_float(new_score):
                 score_diff = new_score - old_score
                 logger.debug(
                     f"Island {island_idx}: New best program {program.id} replaces {old_id} "
@@ -2425,6 +2424,10 @@ class ProgramDatabase:
         # Adding the copy can evict the source. Read its feedback before admission,
         # then store it under the new ID so re-evaluation can't overwrite either copy.
         feedback = self.get_artifacts(program_id)
+        metadata = {**migrant.metadata, "island": target_island, "migrant": True}
+        # A worker's novelty pre-check only compared the program with its own island, so
+        # add() still has to check the copy against this one (and store its embedding).
+        metadata.pop("_novelty_prechecked", None)
         migrant_copy = Program(
             id=str(uuid.uuid4()),
             code=migrant.code,
@@ -2433,7 +2436,7 @@ class ProgramDatabase:
             parent_id=migrant.id,
             generation=migrant.generation,
             metrics=migrant.metrics.copy(),
-            metadata={**migrant.metadata, "island": target_island, "migrant": True},
+            metadata=metadata,
         )
         if self.add(migrant_copy, target_island=target_island) is not None:
             if feedback:
@@ -2979,6 +2982,9 @@ class ProgramDatabase:
         size_threshold = getattr(self.config, "artifact_size_threshold", 32 * 1024)  # 32KB default
 
         for key, value in artifacts.items():
+            # Evaluators also return numpy payloads (residuals, per-case scores), which
+            # json.dumps() below rejects. Convert them as to_dict() does for metrics.
+            value = _copy_field_value(value)
             size = self._get_artifact_size(value)
             if size <= size_threshold:
                 small_artifacts[key] = value

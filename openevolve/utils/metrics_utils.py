@@ -6,6 +6,17 @@ import math
 from typing import Any, Dict, List, Optional
 
 
+def fits_in_float(value: Any) -> bool:
+    """True for an int or float that float() accepts, so not a flag or an int too large for it"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
+
+
 def safe_numeric_average(metrics: Dict[str, Any]) -> float:
     """
     Calculate the average of numeric values in a metrics dictionary,
@@ -174,7 +185,7 @@ def is_failed_evaluation(metrics: Optional[Dict[str, Any]]) -> bool:
             if flag_val is False or (
                 isinstance(flag_val, (int, float))
                 and not isinstance(flag_val, bool)
-                and float(flag_val) == 0.0
+                and flag_val == 0
             ):
                 return True
     if "error" in metrics and metrics["error"] is not None:
@@ -195,7 +206,7 @@ def is_failed_evaluation(metrics: Optional[Dict[str, Any]]) -> bool:
                 name != "error"
                 and isinstance(val, (int, float))
                 and not isinstance(val, bool)
-                and not math.isnan(float(val))
+                and val == val  # not NaN; float() would overflow on a huge int
                 for name, val in metrics.items()
             )
             if not has_other_numeric_score:

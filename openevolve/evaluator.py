@@ -20,6 +20,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -33,6 +34,7 @@ from openevolve.prompt.templates import TemplateManager
 from openevolve.utils.async_utils import TaskPool, run_in_executor
 from openevolve.utils.format_utils import format_metrics_safe
 from openevolve.utils.metrics_utils import (
+    fits_in_float,
     get_fitness_score,
     is_failed_evaluation,
     safe_numeric_average,
@@ -142,7 +144,31 @@ def _native_metric_value(value: Any) -> Any:
     return value
 
 
+def _cascade_metric_value(value: Union[bool, int, float]) -> Union[bool, int, float]:
+    """Convert a stage metric to float, keeping flags and integers too large for a float"""
+    if isinstance(value, bool):
+        return value
+    try:
+        return float(value)
+    except OverflowError:
+        return value
+
+
 logger = logging.getLogger(__name__)
+
+
+class EvaluationProcessError(RuntimeError):
+    """
+    An evaluation with evaluator.isolation 'process' failed
+
+    error_type is the name of the exception that evaluate() raised, or "crash", "memory_limit",
+    "unsupported_result" or "closed". Only what evaluate() raised is worth a retry.
+    """
+
+    def __init__(self, message: str, error_type: str, retry: bool = False):
+        super().__init__(message)
+        self.error_type = error_type
+        self.retry = retry
 
 
 class Evaluator:
@@ -180,6 +206,7 @@ class Evaluator:
         self._stage_evaluator_kwargs: Dict[str, Dict[str, Any]] = {}
         self.evaluation_module: Any = None
         self._evaluation_module_stat: Optional[Tuple[int, int]] = None
+        self._processes: Any = None  # EvaluationProcesses with isolation "process"
 
         # Create a task pool for parallel evaluation
         self.task_pool = TaskPool(max_concurrency=config.parallel_evaluations)
@@ -215,10 +242,16 @@ class Evaluator:
             asyncio.TimeoutError: If the function exceeds the timeout
         """
         loop = asyncio.get_running_loop()
+        if self.config.isolation == "process":
+            # The call stops its process after the timeout, so it always returns
+            return await loop.run_in_executor(self._executor, func, *args)
         try:
             return await asyncio.wait_for(
                 loop.run_in_executor(self._executor, func, *args), timeout=self.config.timeout
             )
+        except SystemExit as e:
+            # sys.exit() in the evaluated program must not end the run
+            raise RuntimeError(f"Evaluation raised {e!r}") from e
         except asyncio.TimeoutError:
             stuck_executor = self._executor
             self._executor = self._new_executor()
@@ -229,6 +262,10 @@ class Evaluator:
         """Load the evaluation function from the evaluation file"""
         if not os.path.exists(self.evaluation_file):
             raise ValueError(f"Evaluation file {self.evaluation_file} not found")
+
+        if self.config.isolation == "process":
+            self._load_in_process()
+            return
 
         try:
             # Add the evaluation file's directory to Python path so it can import local modules
@@ -274,6 +311,32 @@ class Evaluator:
         except Exception as e:
             logger.error(f"Error loading evaluation function: {str(e)}")
             raise
+
+    def _load_in_process(self) -> None:
+        """Load the evaluation file in a process, which also checks evaluator_args"""
+        from openevolve.evaluation_process import EvaluationProcesses
+
+        try:
+            if self._processes is None:
+                self._processes = EvaluationProcesses(self.config, self.evaluation_file)
+            stat_result = os.stat(self.evaluation_file)
+            functions = {
+                name: functools.partial(self._processes.call, name)
+                for name in self._processes.load()
+            }
+        except Exception as e:
+            logger.error(f"Error loading evaluation function: {str(e)}")
+            raise
+
+        self.evaluation_module = SimpleNamespace(**functions)
+        self._evaluation_module_stat = (stat_result.st_mtime_ns, stat_result.st_size)
+        self.evaluate_function = functions["evaluate"]
+        self._validate_cascade_configuration(self.evaluation_module)
+
+    def close(self) -> None:
+        """Stop the processes of config.isolation 'process'. A later evaluation starts a new one."""
+        if self._processes is not None:
+            self._processes.close()
 
     def _get_evaluation_module(self) -> Any:
         """Return the cached evaluation module, reloading only if the file changed on disk."""
@@ -594,11 +657,7 @@ class Evaluator:
                         if "combined_score" in eval_result.metrics:
                             # Original combined_score is just accuracy
                             accuracy = eval_result.metrics["combined_score"]
-                            if (
-                                isinstance(accuracy, (int, float))
-                                and not isinstance(accuracy, bool)
-                                and not math.isnan(float(accuracy))
-                            ):
+                            if fits_in_float(accuracy) and not math.isnan(accuracy):
                                 # Combine with LLM average (70% accuracy, 30% LLM quality)
                                 eval_result.metrics["combined_score"] = (
                                     float(accuracy) * 0.7 + llm_average * 0.3
@@ -670,6 +729,11 @@ class Evaluator:
                         "failure_stage": "evaluation",
                         "attempt": attempt + 1,
                     }
+
+                if isinstance(e, EvaluationProcessError) and not e.retry:
+                    if artifacts_enabled and program_id:
+                        self._pending_artifacts[program_id]["error_type"] = e.error_type
+                    break
 
                 # If this is not the last attempt, wait a bit before retrying
                 if attempt < self.config.max_retries:
@@ -785,7 +849,7 @@ class Evaluator:
         failure_metrics: Dict[str, Any] = {}
         for name, value in prior_result.metrics.items():
             if isinstance(value, (int, float)) and name != "error":
-                failure_metrics[name] = value if isinstance(value, bool) else float(value)
+                failure_metrics[name] = _cascade_metric_value(value)
         failure_metrics["combined_score"] = self._failure_combined_score(prior_result.metrics)
         failure_metrics[stage_passed_key] = 0.0
         failure_metrics["error"] = 0.0
@@ -808,17 +872,17 @@ class Evaluator:
         merged_metrics: Dict[str, Any] = {}
         for name, value in prior_metrics.items():
             if isinstance(value, (int, float)) and name != "error":
-                merged_metrics[name] = value if isinstance(value, bool) else float(value)
+                merged_metrics[name] = _cascade_metric_value(value)
 
         for name, value in stage_metrics.items():
             if isinstance(value, (int, float)) and name != "error":
-                merged_metrics[name] = value if isinstance(value, bool) else float(value)
+                merged_metrics[name] = _cascade_metric_value(value)
 
         if self._is_failed_evaluation(stage_metrics):
             if "error" in stage_metrics and stage_metrics["error"] is not None:
                 err_val = stage_metrics["error"]
                 if isinstance(err_val, (int, float)) and not isinstance(err_val, bool):
-                    merged_metrics["error"] = float(err_val)
+                    merged_metrics["error"] = _cascade_metric_value(err_val)
                 else:
                     merged_metrics["error"] = err_val
             else:
@@ -829,7 +893,7 @@ class Evaluator:
                 "combined_score" in stage_metrics
                 and isinstance(stage_combined, (int, float))
                 and not isinstance(stage_combined, bool)
-                and not math.isnan(float(stage_combined))
+                and stage_combined == stage_combined  # not NaN
             )
             if not has_valid_stage_combined:
                 merged_metrics["combined_score"] = self._failure_combined_score(prior_metrics)
@@ -860,13 +924,15 @@ class Evaluator:
         """
         try:
             module = self._get_evaluation_module()
-            if module is None:
-                return await self._direct_evaluate(program_path)
+        except Exception as e:
+            return self._cascade_setup_failure(e)
 
-            # Check if cascade functions exist
-            if not hasattr(module, "evaluate_stage1"):
-                return await self._direct_evaluate(program_path)
+        # Without a first stage there is no cascade. Errors and timeouts of evaluate()
+        # must reach evaluate_program(), which retries or reports them.
+        if module is None or not hasattr(module, "evaluate_stage1"):
+            return await self._direct_evaluate(program_path)
 
+        try:
             # Run first stage with timeout
             try:
                 stage1_callable = self._invoke_stage_callable(module, "evaluate_stage1")
@@ -994,17 +1060,21 @@ class Evaluator:
             )
 
         except Exception as e:
-            logger.error(f"Error in cascade evaluation: {str(e)}")
-            # Return proper cascade failure result with enhanced context
-            error_context = self._create_cascade_error_context("cascade_setup", e)
-            return EvaluationResult(
-                metrics={"stage1_passed": 0.0, "error": 0.0},
-                artifacts={
-                    "stderr": str(e),
-                    "traceback": traceback.format_exc(),
-                    **error_context,
-                },
-            )
+            return self._cascade_setup_failure(e)
+
+    def _cascade_setup_failure(self, error: Exception) -> EvaluationResult:
+        """Result for an error outside the cascade stages, to be called while handling it"""
+        logger.error(f"Error in cascade evaluation: {str(error)}")
+        # Return proper cascade failure result with enhanced context
+        error_context = self._create_cascade_error_context("cascade_setup", error)
+        return EvaluationResult(
+            metrics={"stage1_passed": 0.0, "error": 0.0},
+            artifacts={
+                "stderr": str(error),
+                "traceback": traceback.format_exc(),
+                **error_context,
+            },
+        )
 
     def _llm_score_bounds(self) -> Optional[Tuple[float, float]]:
         """Range a judge score must fall in to count, or None for no check.
@@ -1174,9 +1244,10 @@ class Evaluator:
         """
         import time
 
+        in_process = isinstance(error, EvaluationProcessError)
         return {
             "failure_stage": stage,
-            "error_type": type(error).__name__,
+            "error_type": error.error_type if in_process else type(error).__name__,
             "error_message": str(error),
             "timestamp": time.time(),
             "cascade_config": self.config.cascade_evaluation,

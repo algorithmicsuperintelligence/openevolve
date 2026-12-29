@@ -17,6 +17,12 @@ from openevolve.evolution_trace import (
     extract_full_lineage_traces
 )
 from openevolve.database import Program
+from openevolve.utils.trace_export_utils import load_traces
+
+try:
+    import h5py
+except ImportError:
+    h5py = None
 
 
 class TestEvolutionTrace(unittest.TestCase):
@@ -186,6 +192,31 @@ class TestEvolutionTracer(unittest.TestCase):
         self.assertEqual(data["traces"][0]["iteration"], 1)
         self.assertEqual(data["traces"][1]["iteration"], 2)
         
+    def test_resumed_run_keeps_earlier_traces(self):
+        """A second run with the same output path adds to the trace in every format"""
+        for format in ("jsonl", "json", "hdf5"):
+            if format == "hdf5" and h5py is None:
+                continue
+            with self.subTest(format=format):
+                output_path = Path(self.temp_dir) / f"trace.{format}"
+                for iteration in (1, 2, 3):
+                    tracer = EvolutionTracer(output_path=str(output_path), format=format)
+                    tracer.log_trace(
+                        iteration=iteration,
+                        parent_program=self.parent_program,
+                        child_program=self.child_program,
+                        artifacts={"scores": [1, 2]},
+                    )
+                    tracer.close()
+                    tracer.close()  # OpenEvolve closes its tracer after a run and in close()
+
+                loaded = load_traces(output_path)
+                traces = loaded if format == "jsonl" else loaded[0]
+                self.assertEqual([trace["iteration"] for trace in traces], [1, 2, 3])
+                for trace in traces:
+                    self.assertEqual(trace["child_metrics"], {"score": 0.6, "accuracy": 0.85})
+                    self.assertEqual(trace["artifacts"], {"scores": [1, 2]})
+
     def test_statistics(self):
         """Test statistics tracking"""
         tracer = EvolutionTracer(

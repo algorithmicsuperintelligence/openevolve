@@ -64,6 +64,68 @@ program already appears among the top or diverse programs.
 For Gemini embeddings, set `GEMINI_API_KEY`. `GOOGLE_API_KEY` is also supported
 as a fallback. OpenEvolve uses Google's OpenAI-compatible endpoint automatically.
 
+## Adaptive Bandit LLM Ensemble Scheduling
+
+By default, OpenEvolve samples evolution models from `llm.models` using static
+fixed `weight` probabilities. Over long runs, models can differ substantially
+in valid-diff rate, fitness improvement yield, and token/latency cost — and the
+best model often shifts across evolution phases (broad early exploration versus
+late fine-grained refinement).
+
+Enable the opt-in adaptive multi-armed bandit scheduler under
+`llm.adaptive_ensemble` to reallocate model traffic dynamically:
+
+```yaml
+llm:
+  models:
+    - name: "gemini-2.5-pro"
+      weight: 0.5
+    - name: "gemini-2.5-flash"
+      weight: 0.5
+  adaptive_ensemble:
+    strategy: "discounted_ucb1"   # "static" (default), "discounted_ucb1", or "discounted_thompson"
+    discount_factor: 0.95         # gamma in (0, 1]; < 1.0 adapts to non-stationary phases
+    min_weight: 0.05              # exploration floor per active model (must satisfy min_weight <= 1/k)
+    warmup_pulls_per_model: 1     # initial round-robin pulls per active model
+    ucb_c: 0.5                    # exploration bonus coefficient (discounted_ucb1)
+    prior_alpha: 1.0              # Beta prior alpha (discounted_thompson)
+    prior_beta: 1.0               # Beta prior beta (discounted_thompson)
+    valid_reward: 0.25            # base reward for valid evaluated candidates
+    improvement_weight: 0.75      # weight on bounded positive fitness improvement
+    improvement_scale: 0.1        # saturation scale for tanh(relative_improvement / scale)
+    cost_penalty_weight: 0.0      # optional token-cost penalty weight (0.0 disables)
+    token_cost_scale: 10000.0     # reference token count for cost penalty
+    latency_penalty_weight: 0.0   # optional LLM latency penalty weight (0.0 disables)
+    latency_cost_scale: 60.0      # reference latency in seconds for penalty
+    seed: null                    # optional isolated RNG seed (falls back to llm/top-level seed)
+```
+
+- **Zero change when disabled:** omitting `llm.adaptive_ensemble` or setting
+  `strategy: "static"` keeps the existing static weighted sampling and its RNG
+  sequence unchanged.
+- **Non-stationary adaptation:** `discounted_ucb1` (Garivier & Moulines, 2008)
+  and `discounted_thompson` (Raj & Kalyani, 2017) exponentially discount past
+  observations by `discount_factor` on every update, while `min_weight`
+  guarantees every active (`weight > 0`) model retains ongoing exploration so
+  recovering models are rediscovered. Models with `weight: 0` remain disabled.
+- **Bounded, fault-tolerant reward:** failed diffs, LLM errors, timeouts,
+  novelty rejections, and non-finite (`NaN`/`±inf`) fitness scores record
+  reward `0.0` without corrupting bandit statistics. Valid candidates receive a
+  bounded reward in `[0.0, 1.0]` combining validity, smoothly saturated
+  improvement over the parent, and optional token/latency penalties.
+- **Multi-process & checkpoint support:** the scheduler lives exclusively in
+  the controller process, assigns a `selected_model_index` to each worker task,
+  and updates on completion without cross-process races. State (including arm
+  statistics and isolated RNG state) is saved to `bandit_state.json` inside
+  each checkpoint and validated on resume; older checkpoints without
+  `bandit_state.json` load cleanly and start fresh.
+- **Observability:** arm allocation summaries are logged at checkpoints and run
+  completion, recorded in evolution trace metadata (`bandit_arm_index`,
+  `bandit_reward`, `bandit_selection_probabilities`), and exposed via
+  `get_bandit_stats()`. Evaluator judge models (`llm.evaluator_models`) and
+  novelty-judge checks (`database.novelty_llm`) remain static and do not mutate
+  adaptive bandit state.
+
 ## Run-level token budget
 
 Set `max_total_tokens` at the top level to a positive integer. Omit it or use
@@ -169,6 +231,42 @@ This replaces the earlier workaround of smuggling per-run settings to the
 evaluator through environment variables. (Note: custom top-level keys in
 `config.yaml` are dropped silently by the config parser — use
 `evaluator.evaluator_args` or the CLI flag instead.)
+
+## Stopping Programs That Crash, Hang, or Use Too Much Memory
+
+By default, `evaluate()` runs in a thread of a worker process. Python cannot stop a
+thread, so a program that never ends keeps running after `evaluator.timeout`. A program
+that crashes the interpreter takes the worker with it. To stop such programs, set:
+
+```yaml
+evaluator:
+  isolation: process      # default: none
+  timeout: 300
+  memory_limit_mb: 4096   # optional, works only with isolation: process
+```
+
+Each worker then keeps one evaluation process, which loads your evaluator file. A
+timeout, a crash, or too much memory ends that process with its children and fails only
+that program. The reason is recorded, and the next program gets a fresh process.
+
+- **This is not a sandbox.** Programs still have your files, your network, and your
+  environment, including API keys. For code that you do not trust, use a container.
+- `memory_limit_mb` counts the resident memory of the evaluation process and all its
+  children, measured about 20 times per second while a program is evaluated. A new child
+  counts after about a second. A program that allocates fast can pass the limit before it is
+  stopped. Memory that forked children share counts once for each child.
+- A program that ends a process in which others ran before runs once more in a fresh
+  process, because an earlier program can be the cause. Both runs share one `timeout`.
+- Processes get SIGTERM, and SIGKILL 5 seconds later. `atexit` functions do not run then. To
+  remove containers or files after a timeout, handle SIGTERM in your evaluator or in the
+  child process that owns them, and end the handler with `os._exit()`. Windows has no
+  SIGTERM, so there the processes end at once.
+- A process can survive when the one that started it ended before, for example in a crash.
+  On Linux and macOS this happens only to a process in a session of its own.
+- Metrics must be numbers, strings, `None`, NumPy values, or lists and dicts of these.
+  Artifacts of other types are stored as `str(value)`.
+- Module-level state of the evaluator lasts from one program to the next. For a fresh
+  process per program, also set the top-level `max_tasks_per_child: 1` (Python 3.11 or later).
 
 ## Evaluation and Prompt Feedback
 
