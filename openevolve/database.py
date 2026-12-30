@@ -2,6 +2,7 @@
 Program database for OpenEvolve
 """
 
+import asyncio
 import base64
 import copy
 import json
@@ -10,6 +11,7 @@ import math
 import os
 import random
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Hashable
@@ -19,7 +21,7 @@ from numbers import Integral
 from types import MappingProxyType
 
 # FileLock removed - no longer needed with threaded parallel processing
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Coroutine, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import quote, unquote
 
 import numpy as np
@@ -207,6 +209,26 @@ def _cosine_similarity_vectors(vec1: List[float], vec2: List[float]) -> float:
     return float(np.dot(arr1, arr2) / (norm_a * norm_b))
 
 
+_novelty_loop: Optional[asyncio.AbstractEventLoop] = None
+_novelty_loop_lock = threading.Lock()
+
+
+def _run_on_novelty_loop(coroutine: Coroutine[Any, Any, Any]) -> Any:
+    """Run a coroutine from sync or async code, always on the same background event loop.
+
+    The novelty LLM keeps its async client between checks, and the client keeps connections
+    that work only on the loop that opened them. asyncio.run() closes its loop every time.
+    """
+    global _novelty_loop
+    with _novelty_loop_lock:
+        if _novelty_loop is None:
+            _novelty_loop = asyncio.new_event_loop()
+            threading.Thread(
+                target=_novelty_loop.run_forever, name="openevolve-novelty", daemon=True
+            ).start()
+    return asyncio.run_coroutine_threadsafe(coroutine, _novelty_loop).result()
+
+
 def llm_judge_novelty(program: Program, similar_program: Program, novelty_llm: Any) -> bool:
     """Ask the novelty LLM whether ``program`` is novel relative to ``similar_program``.
 
@@ -214,8 +236,6 @@ def llm_judge_novelty(program: Program, similar_program: Program, novelty_llm: A
     inside a live event loop). Returns True when the judge is unavailable or its
     answer cannot be parsed, so callers err on the side of admitting a candidate.
     """
-    import asyncio
-
     from openevolve.novelty_judge import NOVELTY_SYSTEM_MSG, NOVELTY_USER_MSG
 
     if novelty_llm is None:
@@ -228,29 +248,12 @@ def llm_judge_novelty(program: Program, similar_program: Program, novelty_llm: A
     )
 
     try:
-        # Check if we're already in an event loop
-        try:
-            asyncio.get_running_loop()
-            # We're in an async context, need to run in a new thread
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(
-                    asyncio.run,
-                    novelty_llm.generate_with_context(
-                        system_message=NOVELTY_SYSTEM_MSG,
-                        messages=[{"role": "user", "content": user_msg}],
-                    ),
-                )
-                content: str = future.result()
-        except RuntimeError:
-            # No event loop running, safe to use asyncio.run()
-            content: str = asyncio.run(
-                novelty_llm.generate_with_context(
-                    system_message=NOVELTY_SYSTEM_MSG,
-                    messages=[{"role": "user", "content": user_msg}],
-                )
+        content: str = _run_on_novelty_loop(
+            novelty_llm.generate_with_context(
+                system_message=NOVELTY_SYSTEM_MSG,
+                messages=[{"role": "user", "content": user_msg}],
             )
+        )
 
         if content is None:
             logger.warning("Novelty LLM returned empty response")
