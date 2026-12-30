@@ -870,7 +870,9 @@ class ProgramDatabase:
         Get the best program based on a metric
 
         Args:
-            metric: Metric to use for ranking (uses combined_score or average if None)
+            metric: Defaults to fitness. An explicit metric excludes programs missing
+                that key. "combined_score" still prioritizes valid, finite evaluations.
+                Other metrics are ranked by their raw values.
 
         Returns:
             Best program or None if database is empty
@@ -893,7 +895,7 @@ class ProgramDatabase:
             # Sort by specific metric
             sorted_programs = sorted(
                 [p for p in self.programs.values() if metric in p.metrics],
-                key=lambda p: p.metrics[metric],
+                key=lambda p: self._metric_rank_key(p, metric),
                 reverse=True,
             )
             if sorted_programs:
@@ -942,7 +944,9 @@ class ProgramDatabase:
 
         Args:
             n: Number of programs to return
-            metric: Metric to use for ranking (uses average if None)
+            metric: Defaults to fitness. An explicit metric excludes programs missing
+                that key. "combined_score" still prioritizes valid, finite evaluations.
+                Other metrics are ranked by their raw values.
             island_idx: If specified, only return programs from this island
 
         Returns:
@@ -973,7 +977,7 @@ class ProgramDatabase:
             # Sort by specific metric
             sorted_programs = sorted(
                 [p for p in candidates if metric in p.metrics],
-                key=lambda p: p.metrics[metric],
+                key=lambda p: self._metric_rank_key(p, metric),
                 reverse=True,
             )
         else:
@@ -1450,6 +1454,18 @@ class ProgramDatabase:
         if embd is not None:
             program.embedding = embd
         return is_novel
+
+    def _metric_rank_key(self, program: Program, metric: str) -> Any:
+        """Apply the usual failure ranking when combined_score is requested explicitly."""
+        value = program.metrics[metric]
+        if metric != "combined_score":
+            return value
+
+        valid, fitness = self._program_rank_key(program)
+        # Explicit queries compare integers exactly, even beyond float precision.
+        if isinstance(value, Integral) and not isinstance(value, bool):
+            return valid, int(value)
+        return valid, fitness
 
     def _program_rank_key(self, program: Program) -> Tuple[int, float]:
         """

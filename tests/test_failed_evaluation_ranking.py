@@ -1,5 +1,5 @@
-"""Failed evaluations must rank behind valid programs in migration, eviction and
-island-best recovery, as they already do in get_best_program (#629).
+"""Failed evaluations must rank behind valid programs in combined-score queries,
+migration, eviction and island-best recovery (#629).
 
 A timeout that reports {"combined_score": 0.0, "timeout": True} has a higher raw
 fitness than a valid program whose score is negative (e.g. a loss of -5.0).
@@ -34,6 +34,49 @@ class TestFailedEvaluationRanking(unittest.TestCase):
             Program(id=pid, code=code or f"x = '{pid}'", metrics=dict(metrics)),
             target_island=island,
         )
+
+    def test_explicit_combined_score_ranks_valid_program_first(self):
+        for failed in (
+            TIMEOUT,
+            {"combined_score": 0.0, "stage2_passed": 0.0, "error": 0.0},
+            {"combined_score": float("inf")},
+            {"combined_score": float("nan")},
+            {"combined_score": None, "error": "bad input"},
+        ):
+            with self.subTest(failed=failed):
+                db = self._db()
+                # Insert the failure first: a raw NaN comparison can leave it there.
+                self._add(db, "failed", failed)
+                self._add(db, "valid", VALID)
+                self.assertEqual(db.get_best_program().id, "valid")
+                self.assertEqual(db.get_best_program(metric="combined_score").id, "valid")
+
+    def test_top_by_combined_score_keeps_failures_last(self):
+        db = self._db()
+        self._add(db, "valid", dict(VALID, aux=1.0))
+        self._add(db, "timeout", dict(TIMEOUT, aux=2.0))
+        self._add(db, "unscored", {"accuracy": 1.0}, island=1)
+        for island in (None, 0):
+            with self.subTest(island=island):
+                top = db.get_top_programs(metric="combined_score", island_idx=island)
+                self.assertEqual([p.id for p in top], ["valid", "timeout"])
+        self.assertEqual(db.get_best_program(metric="combined_score").id, "valid")
+        self.assertEqual(db.get_best_program(metric="aux").id, "timeout")
+        self.assertEqual(db.best_program_id, "unscored")
+
+    def test_explicit_combined_score_uses_fitness_fallback_for_non_scores(self):
+        db = self._db()
+        self._add(db, "higher", {"combined_score": None, "quality": -4.0})
+        self._add(db, "valid", VALID)
+        self._add(db, "lower", {"combined_score": False, "quality": -6.0})
+        top = db.get_top_programs(metric="combined_score")
+        self.assertEqual([p.id for p in top], ["higher", "valid", "lower"])
+
+    def test_explicit_combined_score_preserves_integer_order(self):
+        db = self._db()
+        self._add(db, "lower", {"combined_score": 2**53})
+        self._add(db, "higher", {"combined_score": 2**53 + 1})
+        self.assertEqual(db.get_best_program(metric="combined_score").id, "higher")
 
     def test_migration_sends_the_valid_program_not_the_failure(self):
         db = self._db()
