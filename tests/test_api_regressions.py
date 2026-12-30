@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 from openevolve import api
 from openevolve.api import (
     EvolutionResult,
@@ -483,6 +485,34 @@ class TestEvolveHelpers(unittest.TestCase):
             "def sample_square(x):\n    return min(x, default=float('inf'))\n",
         )
         self.assertEqual(evaluate_program(shortest)["tests_passed"], 3)
+
+    def test_evolve_function_compares_arrays(self):
+        cases = [
+            (np.array([3, 1, 2]), np.array([1, 2, 3])),
+            (np.array([[2, 1], [0, 5]]), np.array([[1, 2], [0, 5]])),
+            ([np.array([2, 1]), 7], [np.array([1, 2]), 7]),
+        ]
+        with mock.patch.object(api, "run_evolution") as run:
+            evolve_function(sample_square, cases, iterations=1)
+        evaluate_program = self.evaluator_from(run)
+        program = """
+            import numpy as np
+
+            def sample_square(x):
+                if isinstance(x, list):
+                    return [np.sort(x[0]), x[1]]
+                return {}
+            """
+        right = self.write("right.py", program.format("np.sort(x)"))
+        unsorted = self.write("unsorted.py", program.format("x"))
+        wrong_shape = self.write("wrong_shape.py", program.format("np.sort(x)[:1]"))
+
+        res = evaluate_program(right)
+        self.assertEqual((res["combined_score"], res["errors"]), (1.0, []))
+        for path in (unsorted, wrong_shape):
+            res = evaluate_program(path)
+            self.assertEqual(res["tests_passed"], 1)
+            self.assertIn("expected", res["errors"][0])
 
     def test_evolve_function_rejects_lambda(self):
         square = lambda x: x * x  # noqa: E731
