@@ -1,4 +1,4 @@
-"""Tests for resuming checkpoints with a different configured island count."""
+"""Tests for restoring island membership, progress and best programs from disk."""
 
 import json
 import os
@@ -97,6 +97,45 @@ class TestCheckpointIslands(unittest.TestCase):
                 resumed.add(self.make_program(2), target_island=1)
                 self.assertIn("program_2", resumed.islands[1])
                 self.assertIn("program_2", resumed.island_feature_maps[1].values())
+
+    def test_resume_from_program_files_keeps_best_after_worse_addition(self):
+        config = DatabaseConfig(
+            db_path=os.path.join(self.checkpoint_path, "incremental"),
+            num_islands=1,
+            population_size=2,
+        )
+        # add() writes the program before a full checkpoint has been saved.
+        ProgramDatabase(config).add(self.make_program(2))
+        resumed = ProgramDatabase(config)
+
+        # Add before calling get_best_program(), which can populate the missing ID.
+        resumed.add(self.make_program(1))
+        self.assertEqual(resumed.get_best_program().id, "program_2")
+        self.assertEqual(resumed.island_best_programs, ["program_2"])
+
+        # The population limit must still protect the original best.
+        resumed.add(self.make_program(0))
+        self.assertIn("program_2", resumed.programs)
+
+    def test_resume_rebuilds_missing_bests_from_saved_islands(self):
+        path = Path(self.checkpoint_path) / "metadata.json"
+        metadata = json.loads(path.read_text())
+        del metadata["island_best_programs"]
+        path.write_text(json.dumps(metadata))
+
+        resumed = self.load_database(num_islands=3)
+        self.assertEqual(resumed.best_program_id, "program_1")
+        self.assertEqual(resumed.island_best_programs, ["program_0", "program_1", None])
+
+    def test_resume_rebuilds_unknown_global_best(self):
+        path = Path(self.checkpoint_path) / "metadata.json"
+        metadata = json.loads(path.read_text())
+        for best_id in ("missing", "", []):
+            with self.subTest(best_id=best_id):
+                metadata["best_program_id"] = best_id
+                path.write_text(json.dumps(metadata))
+                resumed = self.load_database(num_islands=2)
+                self.assertEqual(resumed.best_program_id, "program_1")
 
     def test_resume_without_saved_feature_maps(self):
         metadata_path = os.path.join(self.checkpoint_path, "metadata.json")

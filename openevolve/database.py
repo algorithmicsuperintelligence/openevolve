@@ -12,6 +12,7 @@ import random
 import shutil
 import time
 import uuid
+from collections.abc import Hashable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from numbers import Integral
@@ -1203,7 +1204,10 @@ class ProgramDatabase:
         self._cleanup_stale_island_bests()
 
         # Check best program
-        if self.best_program_id and self.best_program_id not in self.programs:
+        if self.best_program_id is not None and (
+            not isinstance(self.best_program_id, Hashable)
+            or self.best_program_id not in self.programs
+        ):
             logger.warning(f"Best program {self.best_program_id} not found, will recalculate")
             self.best_program_id = None
 
@@ -1233,6 +1237,15 @@ class ProgramDatabase:
         if self.programs and sum(len(island) for island in self.islands) == 0:
             logger.info("No island assignments found, distributing programs across islands")
             self._distribute_programs_to_islands()
+
+        # Without saved best IDs, the next add would treat its candidate as the
+        # first program. Rebuild missing IDs after island membership is known.
+        if self.programs and self.best_program_id is None:
+            self.best_program_id = max(self.programs.values(), key=self._program_rank_key).id
+        for i, island in enumerate(self.islands):
+            if island and self.island_best_programs[i] is None:
+                members = (self.programs[pid] for pid in island)
+                self.island_best_programs[i] = max(members, key=self._program_rank_key).id
 
     def _distribute_programs_to_islands(self) -> None:
         """
