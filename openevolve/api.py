@@ -457,8 +457,19 @@ import importlib.util
 import copy
 import pickle
 
+import numpy as np
+
 FUNC_NAME = {func_name!r}
 TEST_CASES = pickle.loads({cloudpickle.dumps(test_cases)!r})
+
+def is_expected(result, expected):
+    try:
+        return bool(result == expected)
+    except ValueError:
+        # Arrays compare element by element, also when they are inside a list or tuple
+        if isinstance(expected, (list, tuple)) and type(result) is type(expected):
+            return len(result) == len(expected) and all(map(is_expected, result, expected))
+        return np.array_equal(result, expected)
 
 def evaluate(program_path):
     '''Auto-generated evaluator for evolve_function'''
@@ -486,7 +497,7 @@ def evaluate(program_path):
         try:
             # Workers reuse TEST_CASES, so isolate even nested mutations between candidates.
             result = evolved_func(copy.deepcopy(input_val))
-            if result == expected:
+            if is_expected(result, expected):
                 correct += 1
             else:
                 errors.append(f"Input {{input_val}}: expected {{expected}}, got {{result}}")
