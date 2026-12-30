@@ -312,6 +312,28 @@ class TestSampleFromIslandEdgeCases(unittest.TestCase):
         # No inspirations available (only one program)
         self.assertEqual(len(inspirations), 0)
 
+    def test_weighted_mode_with_infinite_score(self):
+        """An infinite score gets the minimum weight instead of breaking the draw"""
+        # Force weighted sampling
+        self.db.config.exploration_ratio = 0.0
+        self.db.config.exploitation_ratio = 0.0
+
+        for program_id, score in [("low", 0.5), ("high", 0.8), ("infinite", float("inf"))]:
+            program = Program(
+                id=program_id,
+                code=f"def {program_id}(): pass",
+                language="python",
+                metrics={"combined_score": score},
+            )
+            self.db.add(program, target_island=0)
+        self.assertEqual(self.db.islands[0], {"low", "high", "infinite"})
+
+        random.seed(42)
+        sampled_ids = [self.db.sample_from_island(island_id=0)[0].id for _ in range(200)]
+
+        # Its share of the total weight is 0.001 / 1.301, less than 0.1%
+        self.assertLess(sampled_ids.count("infinite"), 10)
+
     def test_island_id_wrapping(self):
         """Test that island_id wraps around correctly"""
         # Add programs to island 0
