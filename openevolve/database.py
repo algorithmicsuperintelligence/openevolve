@@ -2343,6 +2343,9 @@ class ProgramDatabase:
 
         logger.info("Performing migration between islands")
 
+        # Hold on to each source program because an earlier move can displace
+        # it from its cell and remove it from self.programs.
+        planned_moves: List[Tuple[Program, int]] = []
         if self.population_strategy and self.population_strategy.migrate:
             snapshot = self._population_snapshot()
             with _strategy_boundary():
@@ -2366,8 +2369,9 @@ class ProgramDatabase:
                         )
                     if move.program_id in self.islands[int(move.target_island)]:
                         raise ValueError("migration target must differ from source island")
-            for move in moves:
-                self._migrate_one(move.program_id, int(move.target_island))
+                    planned_moves.append((self.programs[move.program_id], int(move.target_island)))
+            for migrant, target_island in planned_moves:
+                self._migrate_one(migrant, target_island)
             self.last_migration_generation = max(self.island_generations)
             self._validate_migration_results()
             return
@@ -2376,7 +2380,6 @@ class ProgramDatabase:
         # while migrating lets an island's top slots go to copies it has just received (which
         # _migrate_one skips), and lets those copies displace its own programs from their cells
         # before they get the chance to migrate.
-        planned_moves = []
         for i, island in enumerate(self.islands):
             # Migrant copies are never migrated again, so they must not take migration slots
             island_programs = [
@@ -2399,10 +2402,10 @@ class ProgramDatabase:
 
             for migrant in migrants:
                 for target_island in target_islands:
-                    planned_moves.append((migrant.id, target_island))
+                    planned_moves.append((migrant, target_island))
 
-        for program_id, target_island in planned_moves:
-            self._migrate_one(program_id, target_island)
+        for migrant, target_island in planned_moves:
+            self._migrate_one(migrant, target_island)
 
         # Update last migration generation
         self.last_migration_generation = max(self.island_generations)
@@ -2411,17 +2414,17 @@ class ProgramDatabase:
         # Validate migration results
         self._validate_migration_results()
 
-    def _migrate_one(self, program_id: str, target_island: int) -> None:
-        migrant = self.programs.get(program_id)
-        if migrant is None or migrant.metadata.get("migrant", False):
+    def _migrate_one(self, migrant: Program, target_island: int) -> None:
+        if migrant.metadata.get("migrant", False):
             return
+        program_id = migrant.id
         target_island_programs = [
             self.programs[pid] for pid in self.islands[target_island] if pid in self.programs
         ]
         has_duplicate_code = any(p.code == migrant.code for p in target_island_programs)
         if has_duplicate_code:
             logger.debug(
-                f"Skipping migration of program {migrant.id[:8]} to island {target_island} "
+                f"Skipping migration of program {program_id[:8]} to island {target_island} "
                 f"(duplicate code already exists)"
             )
             return
@@ -2435,7 +2438,7 @@ class ProgramDatabase:
             code=migrant.code,
             changes_description=migrant.changes_description,
             language=migrant.language,
-            parent_id=migrant.id,
+            parent_id=program_id,
             generation=migrant.generation,
             metrics=migrant.metrics.copy(),
             metadata=metadata,
