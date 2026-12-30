@@ -477,6 +477,33 @@ class TestPopulationStrategy(unittest.TestCase):
         self.assertIn(migrants[0].id, db.islands[1])
         self.assertIn("seed", db.islands[0])
 
+    def test_migration_keeps_sources_displaced_by_an_earlier_move(self):
+        self.config.num_islands = 4
+        self.config.feature_dimensions = ["complexity"]
+        moves = (MigrationMove("a", 1), MigrationMove("b", 2))
+        for name, strategy in (
+            ("ring", None),
+            ("forward", PopulationStrategy(migrate=lambda snapshot: moves)),
+            ("reverse", PopulationStrategy(migrate=lambda snapshot: moves[::-1])),
+        ):
+            with self.subTest(order=name):
+                db = ProgramDatabase(self.config, strategy)
+                # Equal-length programs share a cell. Moving a first displaces b
+                # before its turn to migrate to island 2, outside a's neighborhood.
+                source = program("b", 0.5)
+                db.add(program("a", 0.9), target_island=0)
+                db.add(source, target_island=1)
+
+                db.migrate_programs()
+
+                self.assertNotIn("b", db.programs)
+                self.assertEqual(len(db.islands[2]), 1)
+                migrant = db.programs[db.island_best_programs[2]]
+                self.assertIn(migrant.id, db.islands[2])
+                self.assertEqual(migrant.parent_id, "b")
+                self.assertEqual(migrant.code, source.code)
+                self.assertEqual(migrant.metrics, source.metrics)
+
     def test_migration_accepts_integral_targets_but_not_bool(self):
         class Island(IntEnum):
             SECOND = 1
