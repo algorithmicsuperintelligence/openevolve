@@ -1163,7 +1163,9 @@ class ProcessParallelController:
 
     def _select_island(self, iteration: int, island_pending: Dict[int, List[int]]) -> int:
         """Ask a custom policy for an island using a read-only state snapshot."""
-        stats = self.database.get_island_stats()
+        # A checkpoint can retain more islands than this run schedules. Keep
+        # the selector's stats aligned with pending_counts and the valid IDs.
+        stats = self.database.get_island_stats()[: self.num_islands]
         context = IslandSelectionContext(
             iteration=iteration,
             pending_counts=tuple(len(island_pending[i]) for i in range(self.num_islands)),
