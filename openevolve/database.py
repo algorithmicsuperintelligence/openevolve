@@ -1899,6 +1899,10 @@ class ProgramDatabase:
                 weights = []
                 for prog in island_program_objects:
                     fitness = get_fitness_score(prog.metrics, self.config.feature_dimensions)
+                    # An infinite weight would make random.choices raise, so a
+                    # non-finite score gets the minimum weight
+                    if not math.isfinite(fitness):
+                        fitness = 0.0
                     # Add small epsilon to avoid zero weights
                     weights.append(max(fitness, 0.001))
 
