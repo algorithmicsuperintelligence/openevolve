@@ -19,6 +19,7 @@ from types import MappingProxyType
 
 # FileLock removed - no longer needed with threaded parallel processing
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from urllib.parse import quote, unquote
 
 import numpy as np
 
@@ -1895,6 +1896,10 @@ class ProgramDatabase:
                 weights = []
                 for prog in island_program_objects:
                     fitness = get_fitness_score(prog.metrics, self.config.feature_dimensions)
+                    # An infinite weight would make random.choices raise, so a
+                    # non-finite score gets the minimum weight
+                    if not math.isfinite(fitness):
+                        fitness = 0.0
                     # Add small epsilon to avoid zero weights
                     weights.append(max(fitness, 0.001))
 
@@ -3107,8 +3112,13 @@ class ProgramDatabase:
 
     def _write_artifact_file(self, artifact_dir: str, key: str, value: Union[str, bytes]) -> None:
         """Write an artifact to a file"""
-        # Sanitize filename
-        safe_key = "".join(c for c in key if c.isalnum() or c in "._-")
+        # Percent-encode what a filename can't hold; _load_artifact_dir() decodes it
+        safe_key = "".join(
+            c if c.isalnum() or c in "._-" else quote(c, safe="", errors="replace") for c in key
+        )
+        if len(safe_key.encode("utf-8")) > 255:
+            # Too long for a filename once encoded: drop those characters instead
+            safe_key = "".join(c for c in key if c.isalnum() or c in "._-")
         if not safe_key:
             safe_key = "artifact"
 
@@ -3134,18 +3144,19 @@ class ProgramDatabase:
 
         try:
             for filename in os.listdir(artifact_dir):
+                key = unquote(filename)
                 file_path = os.path.join(artifact_dir, filename)
                 if os.path.isfile(file_path):
                     try:
                         # Try to read as text first
                         with open(file_path, "r", encoding="utf-8") as f:
                             content = f.read()
-                        artifacts[filename] = content
+                        artifacts[key] = content
                     except UnicodeDecodeError:
                         # If text fails, read as binary
                         with open(file_path, "rb") as f:
                             content = f.read()
-                        artifacts[filename] = content
+                        artifacts[key] = content
                     except Exception as e:
                         logger.warning(f"Failed to read artifact file {file_path}: {e}")
         except Exception as e:

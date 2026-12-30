@@ -53,6 +53,9 @@ def _replace_span(
 ) -> None:
     """Replace a span in EOL-terminated lines, keeping replaced lines' endings"""
     eols = [_line_eol(line) for line in raw_lines[start : start + old_count]]
+    # Empty text has no raw lines, yet a blank SEARCH still matches it as one empty
+    # line: treat the missing lines as having no terminator
+    eols += [""] * (old_count - len(eols))
     if len(new_lines) == old_count:
         replacement = [line + eol for line, eol in zip(new_lines, eols)]
     else:
