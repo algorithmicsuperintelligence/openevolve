@@ -85,6 +85,31 @@ class TestPopulationStrategy(unittest.TestCase):
                 _, selected = db.sample_from_island(1, num_inspirations=n)
                 self.assertEqual([p.id for p in selected], expected)
 
+    def test_pareto_inspirations_keep_adjacent_large_integer_metrics_distinct(self):
+        strategy = PopulationStrategy(
+            select_parent=lambda state, island: "seed",
+            select_inspirations=pareto_inspirations(maximize="quality", minimize="cost"),
+        )
+        huge = 10**400
+        for quality, cost in [(huge, 2), (2, huge)]:
+            with self.subTest(quality=quality, cost=cost):
+                db = ProgramDatabase(self.config, strategy)
+                seed = program("seed", huge)
+                seed.metrics.update(quality=huge + 2, cost=1)
+                db.add(seed, target_island=0)
+                for pid, q, c in [
+                    ("fast", 1.0, 1.0),
+                    ("middle", quality, cost),
+                    ("accurate", quality + 1, cost + 1),
+                    ("flag", True, 0),
+                ]:
+                    candidate = program(pid, 0.5)
+                    candidate.metrics.update(quality=q, cost=c)
+                    db.add(candidate, target_island=0)
+
+                _, selected = db.sample_from_island(0, num_inspirations=3)
+                self.assertEqual([p.id for p in selected], ["accurate", "middle", "fast"])
+
     def test_pareto_inspirations_skip_incomplete_or_failed_evaluations(self):
         db = ProgramDatabase(self.config)
         db.add(program("parent", 1))
