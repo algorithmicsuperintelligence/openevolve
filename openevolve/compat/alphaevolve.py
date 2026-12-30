@@ -83,7 +83,8 @@ class _AlphaEvolveEvaluator:
             # OpenEvolve error metrics alone have fitness zero, which could beat a
             # valid negative objective (e.g. neg_tour_length). Retain a failure fitness.
             metrics["combined_score"] = self.failure_score
-            metrics["error"] = 0.0
+            # is_failed_evaluation treats zero error alongside a numeric score as success.
+            metrics["error"] = 1.0
             artifacts["error"] = "AlphaEvolve evaluation failed for metrics: " + ", ".join(
                 failed_metrics
             )

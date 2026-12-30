@@ -436,9 +436,13 @@ evaluator module for the CLI. The helper:
 - Keeps all metrics for features and maps the explicitly selected objective to
   `combined_score`, avoiding accidental averaging of unrelated metrics.
 - Stores insights as JSON in the `alphaevolve_insights` artifact.
-- Marks exact `-1e12` sentinel, null, and non-finite scores as failures, with
-  `error: 0.0`, an error artifact, and a `combined_score` of `-1e12`. This avoids
-  giving a failed candidate zero fitness when valid objectives are negative.
+- Marks the exact `-1e12` sentinel, null, and non-finite scores as failures.
+  The adapter sets `error: 1.0`, records an error artifact, and sets
+  `combined_score` to `failure_score` (default `-1e12`). The nonzero flag keeps
+  failed candidates out of Pareto inspirations even when other scores are finite.
+
+Earlier versions of the adapter wrote `error: 0.0` on failure. Loading an old
+checkpoint preserves that value, so those entries can still be selected.
 
 The sentinel is an example convention, not a universal SDK rule. Set
 `failure_sentinel=None` to disable it or choose a different sentinel. Choose a

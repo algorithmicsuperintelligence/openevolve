@@ -9,8 +9,11 @@ from types import SimpleNamespace
 
 from openevolve.api import _prepare_evaluator, run_evolution
 from openevolve.compat.alphaevolve import adapt_evaluator
-from openevolve.config import Config, EvaluatorConfig, LLMConfig, LLMModelConfig
+from openevolve.config import Config, DatabaseConfig, EvaluatorConfig, LLMConfig, LLMModelConfig
+from openevolve.database import Program, ProgramDatabase
 from openevolve.evaluator import Evaluator
+from openevolve.population import PopulationStrategy, pareto_inspirations
+from openevolve.utils.metrics_utils import is_failed_evaluation
 
 
 def evaluation(scores, insights=None):
@@ -83,12 +86,38 @@ class TestAlphaEvolveAdapter(unittest.TestCase):
                 self.assertEqual(result.metrics["combined_score"], -1e12)
                 self.assertEqual(result.metrics["fitness"], -1e12)
                 self.assertEqual(result.metrics["length"], 100)
-                self.assertEqual(result.metrics["error"], 0.0)
+                self.assertTrue(is_failed_evaluation(result.metrics))
+                self.assertEqual(result.metrics["error"], 1.0)
                 self.assertIn("fitness", result.artifacts["error"])
 
     def test_failed_auxiliary_metric_also_marks_evaluation_failed(self):
         result = self.adapt(evaluation([("fitness", 1), ("length", None)]))(self.program)
         self.assertEqual(result.metrics["combined_score"], -1e12)
+        self.assertTrue(is_failed_evaluation(result.metrics))
+
+    def test_pareto_inspirations_skip_failed_auxiliary_scores(self):
+        strategy = PopulationStrategy(
+            select_parent=lambda state, island: "seed",
+            select_inspirations=pareto_inspirations(maximize="fitness", minimize="length"),
+        )
+        for length, expected in [(None, "valid"), (1, "trial")]:
+            with self.subTest(length=length):
+                config = DatabaseConfig(
+                    in_memory=True, num_islands=1, feature_dimensions=["fitness"]
+                )
+                db = ProgramDatabase(config, strategy)
+                for pid, fitness, size in [
+                    ("seed", 1, 3),
+                    ("valid", -0.25, 2),
+                    ("trial", 0, length),
+                ]:
+                    scores = evaluation([("fitness", fitness), ("length", size)])
+                    result = self.adapt(scores)(self.program)
+                    db.add(Program(id=pid, code=pid, metrics=result.metrics), target_island=0)
+
+                self.assertEqual(db.islands[0], {"seed", "valid", "trial"})
+                _, selected = db.sample_from_island(0, num_inspirations=1)
+                self.assertEqual([p.id for p in selected], [expected])
 
     def test_failure_mapping_is_configurable(self):
         result = self.adapt(
@@ -99,6 +128,7 @@ class TestAlphaEvolveAdapter(unittest.TestCase):
     def test_sentinel_can_be_disabled_for_a_valid_negative_score(self):
         result = self.adapt(evaluation([("fitness", -1e12)]), failure_sentinel=None)(self.program)
         self.assertNotIn("error", result.metrics)
+        self.assertFalse(is_failed_evaluation(result.metrics))
 
     def test_missing_duplicate_or_reserved_metrics_raise(self):
         for scores in (
