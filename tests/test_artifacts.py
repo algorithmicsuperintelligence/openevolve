@@ -146,6 +146,32 @@ class TestDatabaseArtifacts(unittest.TestCase):
         program = self.database.get(self.program.id)
         self.assertIsNotNone(program.artifact_dir)
 
+    def test_store_large_artifacts_keeps_names(self):
+        """Test that large artifacts keep their names, so similar names do not collide"""
+        large_content = "x" * (50 * 1024)  # 50KB
+        artifacts = {
+            name: large_content + name for name in ("train loss", "train/loss", "trainloss", "100%")
+        }
+
+        self.database.store_artifacts(self.program.id, artifacts)
+
+        retrieved = self.database.get_artifacts(self.program.id)
+        self.assertEqual(sorted(retrieved), sorted(artifacts))
+        self.assertEqual(retrieved, artifacts)
+
+    def test_store_large_artifacts_with_unusual_names(self):
+        """Test that names a filename can't hold in full still keep their content"""
+        large_content = "x" * (50 * 1024)  # 50KB
+
+        self.database.store_artifacts(
+            self.program.id, {"word " * 40: large_content + "1", "a\ud800": large_content + "2"}
+        )
+
+        self.assertEqual(
+            self.database.get_artifacts(self.program.id),
+            {"word" * 40: large_content + "1", "a?": large_content + "2"},
+        )
+
     def test_store_mixed_artifacts(self):
         """Test storing both small and large artifacts"""
         small_content = "small message"
