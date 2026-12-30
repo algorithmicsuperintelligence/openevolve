@@ -93,8 +93,11 @@ def pareto_inspirations(*, maximize: str, minimize: str):
                 continue
             metrics = state.programs[pid].metrics
             quality, cost = metrics.get(maximize), metrics.get(minimize)
+            # Integers are finite even when math.isfinite cannot convert them to float.
             if is_failed_evaluation(metrics) or not all(
-                isinstance(x, Real) and not isinstance(x, bool) and math.isfinite(x)
+                isinstance(x, Real)
+                and not isinstance(x, bool)
+                and (isinstance(x, int) or math.isfinite(x))
                 for x in (quality, cost)
             ):
                 continue
