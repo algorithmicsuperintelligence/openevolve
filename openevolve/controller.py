@@ -29,6 +29,7 @@ from openevolve.utils.logging_utils import (
     RunIsolationFilter,
     current_run_id,
 )
+from openevolve.utils.metrics_utils import safe_numeric_average
 
 logger = logging.getLogger(__name__)
 
@@ -486,7 +487,7 @@ class OpenEvolve:
                     if isinstance(v, (int, float)) and not isinstance(v, bool)
                 ]
                 if numeric_metrics:
-                    avg_score = sum(numeric_metrics) / len(numeric_metrics)
+                    avg_score = safe_numeric_average(initial_metrics)
                     logger.warning(
                         f"⚠️  No 'combined_score' metric found in evaluation results. "
                         f"Using average of all numeric metrics ({avg_score:.4f}) for evolution guidance. "
