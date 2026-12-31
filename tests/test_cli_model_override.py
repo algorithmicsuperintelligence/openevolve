@@ -133,6 +133,40 @@ llm:
         self.assertEqual(len(config.llm.evaluator_models), 1)
         self.assertEqual(config.llm.evaluator_models[0].name, "test-model")
 
+    def test_evaluator_models_from_config_survive_rebuild(self):
+        """A model override must not replace the judges set in the config file"""
+        for override in ({"primary_model": "writer-b"}, {"secondary_model": "writer-c"}):
+            with self.subTest(override=override):
+                config = Config.from_dict(
+                    {
+                        "llm": {
+                            "primary_model": "writer-a",
+                            "api_base": "http://localhost:8000/v1",
+                            "evaluator_models": [
+                                {"name": "judge", "weight": 0.5, "temperature": 0.1}
+                            ],
+                        }
+                    }
+                )
+                for name, value in override.items():
+                    setattr(config.llm, name, value)
+
+                config.llm.rebuild_models()
+
+                self.assertIn(*override.values(), [model.name for model in config.llm.models])
+                [judge] = config.llm.evaluator_models
+                self.assertEqual((judge.name, judge.weight, judge.temperature), ("judge", 0.5, 0.1))
+                self.assertEqual(judge.api_base, "http://localhost:8000/v1")
+
+    def test_evaluator_models_follow_repeated_overrides(self):
+        """Without own judges, the evaluator keeps using the evolution models"""
+        config = Config.from_dict({"llm": {"primary_model": "writer-a"}})
+
+        for name in ("writer-b", "writer-c"):
+            config.llm.primary_model = name
+            config.llm.rebuild_models()
+            self.assertEqual([model.name for model in config.llm.evaluator_models], [name])
+
     def test_cli_api_base_alone_overrides_config_file_models(self):
         """--api-base without a model flag must reach the models from the config file"""
         with tempfile.TemporaryDirectory() as tmp:
