@@ -2461,6 +2461,9 @@ class ProgramDatabase:
             )
             return
 
+        # Adding the copy can evict the source. Read its feedback before admission,
+        # then store it under the new ID so re-evaluation can't overwrite either copy.
+        feedback = self.get_artifacts(program_id)
         metadata = {**migrant.metadata, "island": target_island, "migrant": True}
         # A worker's novelty pre-check only compared the program with its own island, so
         # add() still has to check the copy against this one (and store its embedding).
@@ -2476,6 +2479,10 @@ class ProgramDatabase:
             metadata=metadata,
         )
         if self.add(migrant_copy, target_island=target_island) is not None:
+            if feedback:
+                self.store_artifacts(migrant_copy.id, feedback)
+                if self.config.db_path:
+                    self._save_program(migrant_copy)
             logger.info("Program %s migrated to island %d", migrant_copy.id[:8], target_island)
 
     def _validate_migration_results(self) -> None:
@@ -3156,15 +3163,19 @@ class ProgramDatabase:
             safe_key = "".join(c for c in key if c.isalnum() or c in "._-")
         if not safe_key:
             safe_key = "artifact"
+        if safe_key in (".", ".."):
+            # These name a directory, not a file: encode the dots (decoded on load)
+            safe_key = safe_key.replace(".", "%2E")
 
+        # safe_key is one path component: separators are percent-encoded above
         file_path = os.path.join(artifact_dir, safe_key)
 
         try:
             if isinstance(value, str):
-                with open(file_path, "w", encoding="utf-8") as f:
+                with open(file_path, "w", encoding="utf-8") as f:  # frame: ignore[CWE-22]
                     f.write(value)
             elif isinstance(value, bytes):
-                with open(file_path, "wb") as f:
+                with open(file_path, "wb") as f:  # frame: ignore[CWE-22]
                     f.write(value)
             else:
                 # Convert to string and write

@@ -2,7 +2,11 @@
 Tests for island migration functionality in openevolve.database
 """
 
+import subprocess
+import sys
+import tempfile
 import unittest
+
 from openevolve.config import Config
 from openevolve.database import Program, ProgramDatabase
 
@@ -77,6 +81,26 @@ class TestIslandMigration(unittest.TestCase):
         # Test with mixed generations below threshold
         self.db.island_generations = [3, 4, 2]  # Max is 4, 4-0=4 < 5
         self.assertFalse(self.db.should_migrate())
+
+    def test_migrant_keeps_inline_and_file_backed_feedback(self):
+        code = "print(sum(range(100)))"
+        run = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        )
+        feedback = {"returncode": str(run.returncode), "stdout": run.stdout}
+        program = Program(id="sum", code=code)
+        with tempfile.TemporaryDirectory() as directory:
+            self.db.config.artifacts_base_path = directory
+            self.db.config.artifact_size_threshold = 1
+            self.db.add(program, target_island=0)
+            self.db.store_artifacts(program.id, feedback)
+
+            self.db.migrate_programs()
+
+            for island in self.db.islands[1:]:
+                (migrant_id,) = island
+                self.assertEqual(self.db.get_artifacts(migrant_id), feedback)
+                self.assertNotEqual(self.db.get(migrant_id).artifact_dir, program.artifact_dir)
 
     def test_migration_ring_topology(self):
         """Test that migration follows ring topology"""
