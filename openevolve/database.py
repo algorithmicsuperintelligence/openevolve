@@ -3163,15 +3163,19 @@ class ProgramDatabase:
             safe_key = "".join(c for c in key if c.isalnum() or c in "._-")
         if not safe_key:
             safe_key = "artifact"
+        if safe_key in (".", ".."):
+            # These name a directory, not a file: encode the dots (decoded on load)
+            safe_key = safe_key.replace(".", "%2E")
 
+        # safe_key is one path component: separators are percent-encoded above
         file_path = os.path.join(artifact_dir, safe_key)
 
         try:
             if isinstance(value, str):
-                with open(file_path, "w", encoding="utf-8") as f:
+                with open(file_path, "w", encoding="utf-8") as f:  # frame: ignore[CWE-22]
                     f.write(value)
             elif isinstance(value, bytes):
-                with open(file_path, "wb") as f:
+                with open(file_path, "wb") as f:  # frame: ignore[CWE-22]
                     f.write(value)
             else:
                 # Convert to string and write
