@@ -12,7 +12,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from openevolve.evolution_trace import extract_evolution_trace_from_checkpoint
+from openevolve.config import DatabaseConfig
+from openevolve.database import Program, ProgramDatabase
+from openevolve.evolution_trace import (
+    extract_evolution_trace_from_checkpoint,
+    extract_full_lineage_traces,
+)
 
 
 def write_program(directory, program_id, parent_id, prompts=None):
@@ -84,6 +89,38 @@ class TestCheckpointPromptExtraction(unittest.TestCase):
         child3 = next(t for t in traces if t.child_id == "child3")
         self.assertEqual(child3.prompt, {"system": "S", "user": "U"})
         self.assertIsNone(child3.llm_response)
+
+    def test_full_lineage_with_a_migrated_copy(self):
+        """Nothing was asked for a migrated copy, so its checkpoint entry has no prompts."""
+        database = ProgramDatabase(
+            DatabaseConfig(num_islands=2, feature_dimensions=["size"], random_seed=1)
+        )
+        database.add(
+            Program(id="seed", code="a", metrics={"combined_score": 0.1, "size": 1}),
+            target_island=0,
+        )
+        database.add(
+            Program(
+                id="best",
+                code="b",
+                parent_id="seed",
+                generation=1,
+                metrics={"combined_score": 0.9, "size": 9},
+            ),
+            target_island=0,
+        )
+        database.log_prompt("best", "diff_user", {"system": "S", "user": "U"}, responses=["R"])
+        database.migrate_programs()
+        checkpoint = self.dir / "checkpoint"
+        database.save(str(checkpoint), iteration=1)
+
+        traces = extract_full_lineage_traces(checkpoint)
+
+        [copy] = [t for t in traces if t["generation_depth"] == 3]
+        made, migrated = copy["improvement_steps"]
+        self.assertEqual(made["action"]["llm_response"], "R")
+        self.assertEqual(migrated["parent_id"], "best")
+        self.assertIsNone(migrated["action"])
 
 
 if __name__ == "__main__":

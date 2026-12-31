@@ -619,7 +619,8 @@ def extract_full_lineage_traces(
             child = lineage[i + 1]
 
             # Extract the action (prompt and response) from child's data
-            prompts = child.get("prompts", {})
+            # A checkpoint stores None for a program without prompts, such as a migrated copy
+            prompts = child.get("prompts") or {}
             action = None
 
             # Get the prompt used (could be diff_user, full_rewrite_user, or other templates)
