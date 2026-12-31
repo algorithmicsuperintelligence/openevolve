@@ -451,6 +451,82 @@ class TestSearchWhitespaceTolerance(unittest.TestCase):
         code, applied = apply_diff_blocks("x = 1", [("y = 1", "y = 2"), ("x = 1", "x = 3")])
         self.assertEqual((code, applied), ("x = 3", 1))
 
+    def test_blank_search_does_not_match_a_blank_line(self):
+        original = '"""Title\n\n\nDetails\n"""\nx = 1\n'
+        for search in ("", "  ", "\n"):
+            with self.subTest(search=search):
+                result = apply_diff_blocks(original, [(search, "y = 2"), ("x = 1", "x = 3")])
+                self.assertEqual(result, (original.replace("x = 1", "x = 3"), 1))
+        diff = "<<<<<<< SEARCH\n=======\ny = 2\n>>>>>>> REPLACE"
+        self.assertEqual(apply_diff(original, diff), original)
+
+    def test_blank_search_fills_blank_text(self):
+        self.assertEqual(apply_diff_blocks("", [("", "x = 1")]), ("x = 1", 1))
+        self.assertEqual(apply_diff_blocks("\n", [("", "x = 1")]), ("x = 1\n", 1))
+
+
+class TestCrLfLineEndings(unittest.TestCase):
+    """CRLF sources keep CRLF output and match LF diffs"""
+
+    @staticmethod
+    def _apply(original, search, replace, eol="\n"):
+        diff = f"<<<<<<< SEARCH{eol}{search}{eol}======={eol}{replace}{eol}>>>>>>> REPLACE{eol}"
+        return apply_diff(original, diff)
+
+    def test_multiline_search_matches_crlf_source(self):
+        original = 'DATA = """a\r\nb\r\n"""\r\nx = 1\r\n'
+        child = self._apply(original, 'b\n"""\nx = 1', 'c\n"""\nx = 2', eol="\r\n")
+        self.assertEqual(child, 'DATA = """a\r\nc\r\n"""\r\nx = 2\r\n')
+        self.assertNotIn("\n", child.replace("\r\n", ""))
+
+    def test_single_line_apply_diff_keeps_crlf_consistent(self):
+        original = "x = 1\r\ny = 2\r\n"
+        self.assertEqual(self._apply(original, "x = 1", "x = 9"), "x = 9\r\ny = 2\r\n")
+
+    def test_lf_source_unchanged_with_crlf_diff(self):
+        original = "x = 1\ny = 2\n"
+        self.assertEqual(self._apply(original, "x = 1", "x = 9", eol="\r\n"), "x = 9\ny = 2\n")
+
+    def test_parse_evolve_blocks_crlf_has_no_carriage_return(self):
+        code = "# EVOLVE-BLOCK-START\r\nx = 1\r\n# EVOLVE-BLOCK-END\r\n"
+        self.assertEqual(parse_evolve_blocks(code), [(0, 2, "x = 1")])
+
+    def test_enforce_evolve_blocks_parent_end_eol(self):
+        child = "a = 99\n# EVOLVE-BLOCK-START\nx = 2\n# EVOLVE-BLOCK-END\nb = 99\n"
+        for end_eol in ("\r\n", "\n"):
+            with self.subTest(end_eol=end_eol):
+                parent = (
+                    f"a = 0\r\n# EVOLVE-BLOCK-START\r\nx = 1\r\n# EVOLVE-BLOCK-END{end_eol}b = 0\n"
+                )
+                expected = (
+                    f"a = 0\r\n# EVOLVE-BLOCK-START\r\nx = 2\r\n# EVOLVE-BLOCK-END{end_eol}b = 0\n"
+                )
+                self.assertEqual(enforce_evolve_blocks(parent, child), expected)
+
+    def test_mixed_eol_untouched_lines_keep_their_endings(self):
+        original = 'DATA = """a\r\nb"""\nprint("hi")\n'
+        child = self._apply(original, 'print("hi")', 'print("bye")')
+        self.assertEqual(child, 'DATA = """a\r\nb"""\nprint("bye")\n')
+
+    def test_crlf_source_with_isolated_lf_line_keeps_lf_line(self):
+        original = "a = 1\r\nb = 2\nc = 3\r\n"
+        self.assertEqual(self._apply(original, "a = 1", "a = 9"), "a = 9\r\nb = 2\nc = 3\r\n")
+
+    def test_equal_length_replacement_keeps_each_line_ending(self):
+        original = "a = 1\r\nb = 2\nc = 3"
+        result = self._apply(original, "a = 1\nb = 2\nc = 3", "x = 1\ny = 2\nz = 3")
+        self.assertEqual(result, "x = 1\r\ny = 2\nz = 3")
+
+    def test_unequal_length_replacement_falls_back_to_first_eol(self):
+        cases = [
+            ("a = 1\r\nb = 2\nc = 3\r\n", "a = 1\nb = 2", "x = 1", "x = 1\r\nc = 3\r\n"),
+            ("a = 1\nb = 2", "a = 1\nb = 2", "x = 1\ny = 2\nz = 3", "x = 1\ny = 2\nz = 3"),
+            ("a = 1\r\nb = 2", "a = 1\nb = 2", "x = 1\ny = 2", "x = 1\r\ny = 2"),
+        ]
+        for original, search, replace, expected in cases:
+            with self.subTest(original=original, replace=replace):
+                self.assertEqual(self._apply(original, search, replace), expected)
+
 
 class TestEvolveBlockParsing(unittest.TestCase):
     """Evolve block markers work with any comment syntax (#422)"""

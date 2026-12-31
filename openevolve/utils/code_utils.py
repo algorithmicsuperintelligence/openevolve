@@ -28,6 +28,44 @@ def _evolve_marker(line: str) -> Optional[str]:
     return None
 
 
+def _split_lines_plain(text: str) -> List[str]:
+    """Split text into lines with CRLF line endings normalized to LF"""
+    return text.replace("\r\n", "\n").split("\n")
+
+
+def _split_lines_keepends(text: str) -> List[str]:
+    """Split text on LF into lines that keep their original line endings"""
+    parts = text.split("\n")
+    return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def _line_eol(line: str) -> str:
+    """Return the line terminator of a line, or "" if it has none"""
+    return "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+
+
+def _replace_span(
+    raw_lines: List[str],
+    start: int,
+    old_count: int,
+    new_lines: List[str],
+    default_eol: str,
+) -> None:
+    """Replace a span in EOL-terminated lines, keeping replaced lines' endings"""
+    eols = [_line_eol(line) for line in raw_lines[start : start + old_count]]
+    # Empty text has no raw lines, yet a blank SEARCH still matches it as one empty
+    # line: treat the missing lines as having no terminator
+    eols += [""] * (old_count - len(eols))
+    if len(new_lines) == old_count:
+        replacement = [line + eol for line, eol in zip(new_lines, eols)]
+    else:
+        eol = next((e for e in eols if e), default_eol)
+        replacement = [line + eol for line in new_lines]
+        if replacement and eols and not eols[-1]:
+            replacement[-1] = new_lines[-1]
+    raw_lines[start : start + old_count] = replacement
+
+
 def parse_evolve_blocks(code: str) -> List[Tuple[int, int, str]]:
     """
     Parse evolve blocks from code
@@ -38,7 +76,7 @@ def parse_evolve_blocks(code: str) -> List[Tuple[int, int, str]]:
     Returns:
         List of tuples (start_line, end_line, block_content)
     """
-    lines = code.split("\n")
+    lines = _split_lines_plain(code)
     blocks = []
 
     in_block = False
@@ -60,37 +98,41 @@ def parse_evolve_blocks(code: str) -> List[Tuple[int, int, str]]:
     return blocks
 
 
-def _split_evolve_regions(code: str) -> Optional[Tuple[List[List[str]], List[List[str]]]]:
+def _split_evolve_regions(code: str) -> Optional[Tuple[List[str], List[str]]]:
     """
-    Split code into the lines outside and inside evolve blocks
+    Split code into (text outside blocks, raw inner block text)
 
-    Returns (outside, blocks) where outside has one more segment than blocks and
-    includes the marker lines, or None if the markers are nested or unmatched.
+    Outside segments include their marker lines with original line endings, so
+    interleaving them with block text keeps outside text byte-identical.
+    Returns None if the markers are nested or unmatched.
     """
-    lines = code.split("\n")
-    outside: List[List[str]] = []
-    blocks: List[List[str]] = []
+    raw_lines = _split_lines_keepends(code)
+    outside_spans: List[Tuple[int, int]] = []
+    block_spans: List[Tuple[int, int]] = []
     segment_start = 0
     open_line: Optional[int] = None
 
-    for i, line in enumerate(lines):
+    for i, line in enumerate(raw_lines):
         marker = _evolve_marker(line)
         if marker == "START":
             if open_line is not None:
                 return None
-            outside.append(lines[segment_start : i + 1])
+            outside_spans.append((segment_start, i + 1))
             open_line = i
         elif marker == "END":
             if open_line is None:
                 return None
-            blocks.append(lines[open_line + 1 : i])
+            block_spans.append((open_line + 1, i))
             segment_start = i
             open_line = None
 
     if open_line is not None:
         return None
-    outside.append(lines[segment_start:])
-    return outside, blocks
+    outside_spans.append((segment_start, len(raw_lines)))
+    return (
+        ["".join(raw_lines[a:b]) for a, b in outside_spans],
+        ["".join(raw_lines[a:b]) for a, b in block_spans],
+    )
 
 
 def enforce_evolve_blocks(original_code: str, new_code: str) -> str:
@@ -123,14 +165,24 @@ def enforce_evolve_blocks(original_code: str, new_code: str) -> str:
             f"expected {len(original[1])} evolve block(s)"
         )
 
-    outside, _ = original
-    _, blocks = proposed
-    result: List[str] = []
-    for segment, block in zip(outside, blocks):
-        result.extend(segment)
-        result.extend(block)
-    result.extend(outside[-1])
-    return "\n".join(result)
+    outside, parent_blocks = original
+    _, proposed_blocks = proposed
+    default_eol = "\r\n" if "\r\n" in original_code else "\n"
+    parts: List[str] = []
+    for i, proposed_block in enumerate(proposed_blocks):
+        parts.append(outside[i])
+        nl = parent_blocks[i].find("\n")
+        if nl == -1:
+            block_eol = default_eol
+        elif nl > 0 and parent_blocks[i][nl - 1] == "\r":
+            block_eol = "\r\n"
+        else:
+            block_eol = "\n"
+        new_lines = _split_lines_plain(proposed_block)[:-1]
+        if new_lines:
+            parts.append(block_eol.join(new_lines) + block_eol)
+    parts.append(outside[-1])
+    return "".join(parts)
 
 
 def _find_search_lines(lines: List[str], search_lines: List[str]) -> int:
@@ -139,7 +191,13 @@ def _find_search_lines(lines: List[str], search_lines: List[str]) -> int:
 
     Matches exactly first, then ignoring trailing whitespace on each line, since
     LLMs often drop or add trailing spaces in SEARCH text. Returns -1 if absent.
+
+    Blank search_lines only match when all of lines is blank. They name no place in
+    other text, where the first blank line can be anywhere, such as in a docstring.
     """
+    if not any(line.strip() for line in search_lines):
+        return -1 if any(line.strip() for line in lines) else 0
+
     size = len(search_lines)
     for i in range(len(lines) - size + 1):
         if lines[i : i + size] == search_lines:
@@ -168,25 +226,7 @@ def apply_diff(
     Returns:
         Modified code
     """
-    # Split into lines for easier processing
-    original_lines = original_code.split("\n")
-    result_lines = original_lines.copy()
-
-    # Extract diff blocks
-    diff_blocks = extract_diffs(diff_text, diff_pattern)
-
-    # Apply each diff block
-    for search_text, replace_text in diff_blocks:
-        search_lines = search_text.split("\n")
-        replace_lines = replace_text.split("\n")
-
-        # Find where the search pattern starts in the original code
-        i = _find_search_lines(result_lines, search_lines)
-        if i >= 0:
-            # Replace the matched section
-            result_lines[i : i + len(search_lines)] = replace_lines
-
-    return "\n".join(result_lines)
+    return apply_diff_blocks(original_code, extract_diffs(diff_text, diff_pattern))[0]
 
 
 def extract_diffs(
@@ -445,19 +485,25 @@ def apply_diff_blocks(original_text: str, diff_blocks: List[Tuple[str, str]]) ->
     """
     Apply diff blocks line-wise and return (new_text, applied_count)
     """
-    lines = original_text.split("\n")
+    if not diff_blocks:
+        return original_text, 0
+
+    raw_lines = _split_lines_keepends(original_text)
+    lines = [line.rstrip("\r\n") for line in raw_lines]
+    default_eol = "\r\n" if "\r\n" in original_text else "\n"
     applied = 0
 
     for search_text, replace_text in diff_blocks:
-        search_lines = search_text.split("\n")
-        replace_lines = replace_text.split("\n")
+        search_lines = _split_lines_plain(search_text)
+        replace_lines = _split_lines_plain(replace_text)
 
         i = _find_search_lines(lines, search_lines)
         if i >= 0:
+            _replace_span(raw_lines, i, len(search_lines), replace_lines, default_eol)
             lines[i : i + len(search_lines)] = replace_lines
             applied += 1
 
-    return "\n".join(lines), applied
+    return "".join(raw_lines), applied
 
 
 def split_diffs_by_target(
@@ -472,15 +518,15 @@ def split_diffs_by_target(
 
     If a SEARCH matches both targets, it's ambiguous and we raise error
     """
-    code_lines = code_text.split("\n")
-    desc_lines = changes_description_text.split("\n")
+    code_lines = _split_lines_plain(code_text)
+    desc_lines = _split_lines_plain(changes_description_text)
 
     code_blocks: List[Tuple[str, str]] = []
     desc_blocks: List[Tuple[str, str]] = []
     unmatched: List[Tuple[str, str]] = []
 
     for search_text, replace_text in diff_blocks:
-        search_lines = search_text.split("\n")
+        search_lines = _split_lines_plain(search_text)
 
         matches_code = _can_apply_linewise(code_lines, search_lines)
         matches_desc = _can_apply_linewise(desc_lines, search_lines)

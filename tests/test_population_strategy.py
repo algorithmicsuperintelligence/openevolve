@@ -85,6 +85,31 @@ class TestPopulationStrategy(unittest.TestCase):
                 _, selected = db.sample_from_island(1, num_inspirations=n)
                 self.assertEqual([p.id for p in selected], expected)
 
+    def test_pareto_inspirations_keep_adjacent_large_integer_metrics_distinct(self):
+        strategy = PopulationStrategy(
+            select_parent=lambda state, island: "seed",
+            select_inspirations=pareto_inspirations(maximize="quality", minimize="cost"),
+        )
+        huge = 10**400
+        for quality, cost in [(huge, 2), (2, huge)]:
+            with self.subTest(quality=quality, cost=cost):
+                db = ProgramDatabase(self.config, strategy)
+                seed = program("seed", huge)
+                seed.metrics.update(quality=huge + 2, cost=1)
+                db.add(seed, target_island=0)
+                for pid, q, c in [
+                    ("fast", 1.0, 1.0),
+                    ("middle", quality, cost),
+                    ("accurate", quality + 1, cost + 1),
+                    ("flag", True, 0),
+                ]:
+                    candidate = program(pid, 0.5)
+                    candidate.metrics.update(quality=q, cost=c)
+                    db.add(candidate, target_island=0)
+
+                _, selected = db.sample_from_island(0, num_inspirations=3)
+                self.assertEqual([p.id for p in selected], ["accurate", "middle", "fast"])
+
     def test_pareto_inspirations_skip_incomplete_or_failed_evaluations(self):
         db = ProgramDatabase(self.config)
         db.add(program("parent", 1))
@@ -476,6 +501,33 @@ class TestPopulationStrategy(unittest.TestCase):
         self.assertEqual(migrants[0].parent_id, "seed")
         self.assertIn(migrants[0].id, db.islands[1])
         self.assertIn("seed", db.islands[0])
+
+    def test_migration_keeps_sources_displaced_by_an_earlier_move(self):
+        self.config.num_islands = 4
+        self.config.feature_dimensions = ["complexity"]
+        moves = (MigrationMove("a", 1), MigrationMove("b", 2))
+        for name, strategy in (
+            ("ring", None),
+            ("forward", PopulationStrategy(migrate=lambda snapshot: moves)),
+            ("reverse", PopulationStrategy(migrate=lambda snapshot: moves[::-1])),
+        ):
+            with self.subTest(order=name):
+                db = ProgramDatabase(self.config, strategy)
+                # Equal-length programs share a cell. Moving a first displaces b
+                # before its turn to migrate to island 2, outside a's neighborhood.
+                source = program("b", 0.5)
+                db.add(program("a", 0.9), target_island=0)
+                db.add(source, target_island=1)
+
+                db.migrate_programs()
+
+                self.assertNotIn("b", db.programs)
+                self.assertEqual(len(db.islands[2]), 1)
+                migrant = db.programs[db.island_best_programs[2]]
+                self.assertIn(migrant.id, db.islands[2])
+                self.assertEqual(migrant.parent_id, "b")
+                self.assertEqual(migrant.code, source.code)
+                self.assertEqual(migrant.metrics, source.metrics)
 
     def test_migration_accepts_integral_targets_but_not_bool(self):
         class Island(IntEnum):

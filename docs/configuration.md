@@ -406,6 +406,10 @@ generation. It must return an island ID from `0` to `num_islands - 1`. It runs i
 main process before each iteration is submitted. Without a selector, OpenEvolve uses
 its existing balanced island scheduling.
 
+When you resume with fewer islands, the database keeps the extra islands from the
+checkpoint. The selector sees only the islands it can schedule. Both
+`context.islands` and `context.pending_counts` have `num_islands` entries.
+
 ## Population Strategies
 
 Population management can use decision hooks. For example, this policy lets a

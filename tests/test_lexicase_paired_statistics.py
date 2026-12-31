@@ -142,9 +142,9 @@ class TestPairedRunFirstHitIntegration(unittest.TestCase):
         cls.pe = load_paired()
 
     def test_mad_seed2_early_hit_survives_eviction(self):
-        # Reviewer evidence: MAD seed 2, 400 evals, target 1.5 -> actual first
-        # hit 170, survivor-only (deprecated) 271. The corrected statistic must
-        # report 170 and match an independent recomputation from the history.
+        # MAD seed 2 first reaches the target at evaluation 170. Keeping all
+        # planned migrations changes which later hits survive, not the first
+        # hit in the full evaluation history.
         r = asyncio.run(self.pe.run_one("mad", 2, 400, 1.5))
         history = r["history"]
         self.assertEqual(len(history), 400)
@@ -156,7 +156,7 @@ class TestPairedRunFirstHitIntegration(unittest.TestCase):
         self.assertEqual(r["evals_to_target"], 170)
         self.assertTrue(r["hit_target"])
         # The deprecated survivor-only definition over-reports (early hit evicted).
-        self.assertEqual(r["survivor_first_hit_evals"], 271)
+        self.assertEqual(r["survivor_first_hit_evals"], 250)
         self.assertLess(r["evals_to_target"], r["survivor_first_hit_evals"])
         # Whole-run best is at least as good as the final-survivor best.
         self.assertLessEqual(r["run_best_train_mean"], r["best_train_mean"])

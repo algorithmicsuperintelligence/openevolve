@@ -1,6 +1,7 @@
 """Behavior and compatibility tests for pluggable island scheduling."""
 
 import asyncio
+import tempfile
 import unittest
 from concurrent.futures import Future
 from dataclasses import FrozenInstanceError
@@ -44,6 +45,26 @@ class TestIslandSelector(unittest.TestCase):
         with patch.object(self.database, "get_island_stats", side_effect=AssertionError):
             submitted = self._run_with_submit_mock(iterations=6)
         self.assertEqual(submitted, [(1, 0), (2, 1), (3, 2), (4, 0), (5, 1), (6, 2)])
+
+    def test_resumed_selector_sees_the_configured_islands(self):
+        self.database.add(
+            Program(id="saved", code="pass", metrics={"combined_score": 1.0}), target_island=2
+        )
+
+        def least_pending(context):
+            return min(range(len(context.islands)), key=lambda i: context.pending_counts[i])
+
+        with tempfile.TemporaryDirectory() as checkpoint:
+            self.database.save(checkpoint)
+            for count in (2, 5):
+                with self.subTest(num_islands=count):
+                    self.config.database.num_islands = count
+                    self.database = ProgramDatabase(self.config.database)
+                    self.database.load(checkpoint)
+
+                    submitted = self._run_with_submit_mock(least_pending, iterations=count + 1)
+                    self.assertEqual([i for _, i in submitted], [*range(count), 0])
+                    self.assertIn("saved", self.database.islands[2])
 
     def test_custom_selector_controls_initial_and_replacement_tasks(self):
         contexts = []

@@ -710,7 +710,8 @@ def _run_iteration(
             if not new_code:
                 return _reject(error=f"No valid code found in response")
 
-            if new_code == parent.code:
+            # The parsed rewrite has no newline at its end, but most program files do
+            if new_code.strip() == parent.code.strip():
                 return _reject(error="Rewrite is identical to the parent program")
 
             child_code = new_code
@@ -1162,7 +1163,9 @@ class ProcessParallelController:
 
     def _select_island(self, iteration: int, island_pending: Dict[int, List[int]]) -> int:
         """Ask a custom policy for an island using a read-only state snapshot."""
-        stats = self.database.get_island_stats()
+        # A checkpoint can retain more islands than this run schedules. Keep
+        # the selector's stats aligned with pending_counts and the valid IDs.
+        stats = self.database.get_island_stats()[: self.num_islands]
         context = IslandSelectionContext(
             iteration=iteration,
             pending_counts=tuple(len(island_pending[i]) for i in range(self.num_islands)),
@@ -1346,6 +1349,12 @@ class ProcessParallelController:
                     limit,
                     len(pending_futures),
                 )
+
+        def record_novelty_usage():
+            # Both new children and migrating copies can trigger the judge in this process.
+            novelty_usage = take_usage(getattr(self.database, "novelty_llm", None))
+            record_usage(novelty_usage)
+            record_usage(novelty_usage, "novelty")
 
         # Early stopping tracking
         early_stopping_enabled = self.config.early_stopping_patience is not None
@@ -1533,10 +1542,7 @@ class ProcessParallelController:
                             target_island=result.target_island,
                         )
                     finally:
-                        # The novelty judge calls its LLM inside add(), in this process.
-                        novelty_usage = take_usage(getattr(self.database, "novelty_llm", None))
-                        record_usage(novelty_usage)
-                        record_usage(novelty_usage, "novelty")
+                        record_novelty_usage()
                     if admitted_id is None:
                         raise _CandidateRejected(child_program.id)
 
@@ -1626,7 +1632,10 @@ class ProcessParallelController:
                     # Check migration
                     if self.database.should_migrate():
                         logger.info(f"Performing migration at iteration {completed_iteration}")
-                        self.database.migrate_programs()
+                        try:
+                            self.database.migrate_programs()
+                        finally:
+                            record_novelty_usage()
                         self.database.log_island_status()
 
                     # Log progress

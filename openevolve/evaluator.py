@@ -864,6 +864,7 @@ class Evaluator:
         self,
         prior_metrics: Dict[str, Any],
         stage_metrics: Dict[str, Any],
+        stage_passed_key: str,
     ) -> Dict[str, Any]:
         """
         Merge metrics from a cascade stage while preserving failure indicators and
@@ -897,6 +898,11 @@ class Evaluator:
             )
             if not has_valid_stage_combined:
                 merged_metrics["combined_score"] = self._failure_combined_score(prior_metrics)
+
+            # Adding a numeric score makes an empty result or {"error": 0.0}
+            # look successful. Keep the failure visible to later gates and ranking.
+            if not self._is_failed_evaluation(merged_metrics):
+                merged_metrics[stage_passed_key] = 0.0
 
         return merged_metrics
 
@@ -1000,7 +1006,7 @@ class Evaluator:
 
             # Merge results from stage 1 and 2
             merged_metrics = self._merge_cascade_stage_metrics(
-                stage1_eval_result.metrics, stage2_eval_result.metrics
+                stage1_eval_result.metrics, stage2_eval_result.metrics, "stage2_passed"
             )
 
             # Merge artifacts
@@ -1050,7 +1056,7 @@ class Evaluator:
 
             # Merge stage 3 results
             merged_stage3_metrics = self._merge_cascade_stage_metrics(
-                merged_result.metrics, stage3_eval_result.metrics
+                merged_result.metrics, stage3_eval_result.metrics, "stage3_passed"
             )
             merged_stage3_artifacts = dict(merged_result.artifacts)
             merged_stage3_artifacts.update(stage3_eval_result.artifacts)

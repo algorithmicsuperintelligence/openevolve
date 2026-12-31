@@ -18,7 +18,7 @@ from openevolve.config import Config, DatabaseConfig, EvaluatorConfig, LLMModelC
 from openevolve.database import Program, ProgramDatabase
 from openevolve.evaluator import Evaluator
 from openevolve.process_parallel import ProcessParallelController, SerializableResult
-from openevolve.utils.metrics_utils import get_fitness_score
+from openevolve.utils.metrics_utils import get_fitness_score, is_failed_evaluation
 
 
 class CascadeTestMixin:
@@ -236,6 +236,77 @@ def evaluate_stage2(program_path):
         explicit_zero = await evaluator.evaluate_program("x = 1", "explicit")
         self.assertEqual(explicit_zero["error"], "All trials failed")
         self.assertEqual(explicit_zero["combined_score"], 0.0)
+
+    async def test_stage2_error_without_a_score_stops_at_a_zero_threshold(self):
+        eval_path = self.write_eval_file(
+            "eval_zero_error.py",
+            """
+def evaluate(program_path):
+    return {"combined_score": 0.0}
+
+def evaluate_stage1(program_path):
+    return {"combined_score": 0.8}
+
+def evaluate_stage2(program_path):
+    with open(program_path, encoding="utf-8") as fh:
+        if "FAIL" in fh.read():
+            return {"error": 0.0}
+    return {"error": 0.0, "combined_score": 0.0}
+
+def evaluate_stage3(program_path):
+    return {"combined_score": 1.0, "reached_stage3": True}
+""",
+        )
+        evaluator = Evaluator(
+            EvaluatorConfig(cascade_evaluation=True, cascade_thresholds=[0.5, 0.0]),
+            str(eval_path),
+        )
+        self.addCleanup(evaluator._executor.shutdown, wait=True)
+
+        failed = await evaluator.evaluate_program("# FAIL", "failed")
+        self.assertNotIn("reached_stage3", failed)
+        self.assertEqual(failed["stage2_passed"], 0.0)
+        self.assertEqual(failed["error"], 0.0)
+        self.assertTrue(is_failed_evaluation(failed))
+        self.assertEqual(failed["combined_score"], 0.0)
+
+        valid = await evaluator.evaluate_program("x = 1", "valid")
+        self.assertTrue(valid["reached_stage3"])
+
+    async def test_empty_stage3_result_ranks_below_a_valid_negative_score(self):
+        eval_path = self.write_eval_file(
+            "eval_empty_stage3.py",
+            """
+def evaluate(program_path):
+    return {"score": 0.0, "error": 0.0}
+
+evaluate_stage1 = evaluate_stage2 = evaluate
+
+def evaluate_stage3(program_path):
+    with open(program_path, encoding="utf-8") as fh:
+        if "EMPTY" in fh.read():
+            return {}
+    return {"combined_score": -0.25}
+""",
+        )
+        evaluator = Evaluator(
+            EvaluatorConfig(cascade_evaluation=True, cascade_thresholds=[-0.5, -0.5]),
+            str(eval_path),
+        )
+        self.addCleanup(evaluator._executor.shutdown, wait=True)
+
+        failed = await evaluator.evaluate_program("# EMPTY", "empty")
+        valid = await evaluator.evaluate_program("x = 1", "valid")
+        self.assertEqual(valid["combined_score"], -0.25)
+        self.assertFalse(is_failed_evaluation(valid))
+
+        db = ProgramDatabase(DatabaseConfig(in_memory=True, num_islands=2))
+        db.add(Program(id="empty", code="# EMPTY", metrics=failed), target_island=0)
+        db.add(Program(id="valid", code="x = 1", metrics=valid), target_island=1)
+        self.assertEqual(db.get_best_program().id, "valid")
+        self.assertEqual(failed["combined_score"], 0.0)
+        self.assertEqual(failed["stage3_passed"], 0.0)
+        self.assertTrue(is_failed_evaluation(failed))
 
     async def test_empty_cascade_thresholds_returns_stage1_cleanly(self):
         eval_path = self.write_eval_file(

@@ -10,13 +10,14 @@ import signal
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Tuple
+from typing import Any, Callable, Dict, Mapping, Tuple
 
 from openevolve.api import _prepare_evaluator
 from openevolve.config import Config
 from openevolve.controller import OpenEvolve
 from openevolve.database import Program
 from openevolve.utils.code_utils import extract_code_language
+from openevolve.utils.metrics_utils import is_failed_evaluation
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,10 @@ class CoevolutionResult:
 CompetitiveEvaluator = Callable[[str, str, Tuple[Opponent, ...]], Dict[str, float]]
 
 
-def _has_finite_score(metrics: Mapping[str, object]) -> bool:
+def _has_finite_score(metrics: Dict[str, Any]) -> bool:
+    # A failed evaluation can still carry a finite fallback score.
+    if is_failed_evaluation(metrics):
+        return False
     score = metrics.get("combined_score")
     return not isinstance(score, bool) and isinstance(score, (int, float)) and math.isfinite(score)
 

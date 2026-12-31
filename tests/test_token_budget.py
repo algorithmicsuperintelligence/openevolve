@@ -6,13 +6,14 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from dacite.exceptions import WrongTypeError
 
-from openevolve.config import Config
+from openevolve.config import Config, LLMModelConfig
 from openevolve.controller import OpenEvolve
 from openevolve.database import Program, ProgramDatabase
+from openevolve.llm.ensemble import LLMEnsemble
 from openevolve.process_parallel import ProcessParallelController, SerializableResult
 
 
@@ -104,6 +105,77 @@ class TestTokenBudget(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(submit.call_count, 2)
         self.assertEqual(self.db.token_usage["total_tokens"], 13)
         self.assertEqual(self.db.token_usage["calls"], 3)
+
+    def migration_pool(self, verdict):
+        self.config.database.num_islands = 2
+        self.config.database.migration_interval = 1
+        db = ProgramDatabase(self.config.database)
+        # A resident migrant won't be sent back. Only the child on island 0 migrates.
+        seed = Program(id="seed", code="x = 0", embedding=[1.0], metadata={"migrant": True})
+        db.add(seed, target_island=1)
+        db.embedding_client = Mock()
+        db.embedding_client.get_embedding.return_value = [1.0]
+        db.similarity_threshold = 0.5
+        judge = Mock(last_usage={"total_tokens": 5})
+        judge.generate_with_context = AsyncMock(return_value=verdict)
+        db.novelty_llm = LLMEnsemble([LLMModelConfig(name="judge", init_client=lambda _: judge)])
+        pool = ProcessParallelController(self.config, "evaluate.py", db)
+        pool.executor = object()
+        return pool, judge
+
+    async def test_migration_judge_reaches_budget_before_next_submission(self):
+        pool, judge = self.migration_pool("NOVEL")
+        self.config.checkpoint_interval = 1
+        first, second, third = Future(), Future(), Future()
+        first.set_result(self.candidate(1, 5, 0.8))
+        # The in-flight child has already passed its worker's novelty check.
+        child = self.candidate(2, 3, 0.9)
+        child.target_island = 1
+        child.child_program_dict["metadata"]["_novelty_prechecked"] = True
+        asyncio.get_running_loop().call_soon(second.set_result, child)
+        third.set_result(SerializableResult(iteration=3, error="bad diff"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = OpenEvolve.__new__(OpenEvolve)
+            run.config, run.database, run.parallel_controller = self.config, pool.database, pool
+            run._save_checkpoint = Mock(side_effect=lambda i: pool.database.save(directory, i))
+            with patch.object(
+                pool, "_submit_iteration", side_effect=[first, second, third]
+            ) as submit:
+                await run._run_evolution_with_checkpoints(1, 3, None)
+            judge.generate_with_context.assert_awaited_once()
+            self.assertEqual(submit.call_count, 2)
+            run._save_checkpoint.assert_called_once_with(2)
+            pool.database.load(directory)
+            self.assertIn("child_2", pool.database.programs)
+            self.assertEqual(pool.database.token_usage["total_tokens"], 13)
+            self.assertEqual(pool.database.token_usage["calls"], 3)
+            novelty = pool.database.token_usage_by_source["novelty"]
+            self.assertEqual(novelty["total_tokens"], 5)
+            self.assertEqual(novelty["calls"], 1)
+            with patch.object(pool, "_submit_iteration") as submit:
+                await pool.run_evolution(3, 1)
+                submit.assert_not_called()
+
+    async def test_migration_error_keeps_reported_judge_usage(self):
+        pool, judge = self.migration_pool("NOT_NOVEL")
+        first = Future()
+        first.set_result(self.candidate(1, 5, 0.8))
+        with (
+            patch.object(pool, "_submit_iteration", return_value=first),
+            patch.object(
+                pool.database,
+                "_validate_migration_results",
+                side_effect=RuntimeError("failed validation"),
+            ),
+        ):
+            await pool.run_evolution(1, 1)
+
+        self.assertEqual(pool.last_iteration_error, "failed validation")
+        calls = judge.generate_with_context.await_count
+        self.assertGreater(calls, 0)
+        self.assertEqual(pool.database.token_usage["total_tokens"], 5 + calls * 5)
+        self.assertEqual(pool.database.token_usage_by_source["novelty"]["calls"], calls)
 
     async def test_usage_by_source(self):
         self.config.max_total_tokens = None

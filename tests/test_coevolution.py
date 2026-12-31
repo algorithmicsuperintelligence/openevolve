@@ -187,14 +187,47 @@ class TestCoevolution(unittest.TestCase):
         with patch("openevolve.coevolution.OpenEvolve.run", self.evolve):
             self.run_competition(rounds=1)
         before = (self.output / "coevolution.json").read_bytes()
-        with (
-            patch("openevolve.evaluator.Evaluator.evaluate_program", return_value={"error": 0.0}),
-            patch("openevolve.coevolution.OpenEvolve.run") as generate,
+        for metrics in (
+            {"error": 0.0},
+            {"combined_score": 0.0, "timeout": True},
+            {"combined_score": 0.5, "stage2_passed": 0.0},
         ):
-            with self.assertRaisesRegex(ValueError, "Re-evaluation failed"):
-                self.run_competition(resume=True)
-            generate.assert_not_called()
+            with (
+                self.subTest(metrics=metrics),
+                patch("openevolve.evaluator.Evaluator.evaluate_program", return_value=metrics),
+                patch("openevolve.coevolution.OpenEvolve.run") as generate,
+            ):
+                with self.assertRaisesRegex(ValueError, "Re-evaluation failed"):
+                    self.run_competition(resume=True)
+                generate.assert_not_called()
+                self.assertEqual((self.output / "coevolution.json").read_bytes(), before)
+
+    def test_failed_champion_with_finite_score_does_not_advance_phase(self):
+        with patch("openevolve.coevolution.OpenEvolve.run", self.evolve):
+            self.run_competition(rounds=1)
+        before = (self.output / "coevolution.json").read_bytes()
+
+        async def failed_champion(engine, iterations):
+            champion = engine.database.get_best_program()
+            champion.metrics = {"combined_score": 0.0, "error": 1.0}
+            return champion
+
+        with (
+            patch("openevolve.coevolution.OpenEvolve.run", failed_champion),
+            self.assertRaisesRegex(ValueError, "No valid champion"),
+        ):
+            self.run_competition(resume=True)
         self.assertEqual((self.output / "coevolution.json").read_bytes(), before)
+
+    def test_negative_score_with_zero_error_is_valid(self):
+        metrics = {"combined_score": -5.0, "error": 0.0}
+        with (
+            patch("openevolve.evaluator.Evaluator.evaluate_program", return_value=metrics),
+            patch("openevolve.coevolution.OpenEvolve.run", self.evolve),
+        ):
+            result = self.run_competition(rounds=1)
+        self.assertEqual(result.completed_phases, 2)
+        self.assertEqual(result.champions["blue"].metrics, metrics)
 
     def test_drops_stale_artifacts_prompts_and_parent_metrics(self):
         with patch("openevolve.coevolution.OpenEvolve.run", self.evolve):
