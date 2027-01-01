@@ -14,6 +14,7 @@ from openevolve.utils.metrics_utils import (
     fits_in_float,
     format_feature_coordinates,
     get_fitness_score,
+    is_failed_evaluation,
     safe_numeric_average,
 )
 
@@ -234,23 +235,31 @@ class PromptSampler:
         improvement_areas = []
         feature_dimensions = feature_dimensions or []
 
-        if metrics and lineage_parent_metrics:
+        if (
+            metrics
+            and lineage_parent_metrics
+            and not is_failed_evaluation(metrics)
+            and not is_failed_evaluation(lineage_parent_metrics)
+        ):
             current_fitness = get_fitness_score(metrics, feature_dimensions)
             prev_fitness = get_fitness_score(lineage_parent_metrics, feature_dimensions)
 
-            if current_fitness > prev_fitness:
-                msg = self.template_manager.get_fragment(
-                    "fitness_improved", prev=prev_fitness, current=current_fitness
-                )
-                improvement_areas.append(msg)
-            elif current_fitness < prev_fitness:
-                msg = self.template_manager.get_fragment(
-                    "fitness_declined", prev=prev_fitness, current=current_fitness
-                )
-                improvement_areas.append(msg)
-            elif abs(current_fitness - prev_fitness) < 1e-6:  # Essentially unchanged
-                msg = self.template_manager.get_fragment("fitness_stable", current=current_fitness)
-                improvement_areas.append(msg)
+            if math.isfinite(current_fitness) and math.isfinite(prev_fitness):
+                if current_fitness > prev_fitness:
+                    msg = self.template_manager.get_fragment(
+                        "fitness_improved", prev=prev_fitness, current=current_fitness
+                    )
+                    improvement_areas.append(msg)
+                elif current_fitness < prev_fitness:
+                    msg = self.template_manager.get_fragment(
+                        "fitness_declined", prev=prev_fitness, current=current_fitness
+                    )
+                    improvement_areas.append(msg)
+                elif abs(current_fitness - prev_fitness) < 1e-6:  # Essentially unchanged
+                    msg = self.template_manager.get_fragment(
+                        "fitness_stable", current=current_fitness
+                    )
+                    improvement_areas.append(msg)
 
         # Note feature exploration (not good/bad, just informational)
         if feature_dimensions:
