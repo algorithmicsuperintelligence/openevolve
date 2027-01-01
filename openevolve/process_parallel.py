@@ -902,7 +902,7 @@ def _terminate_process_pool(executor: ProcessPoolExecutor, with_children: bool =
 
 def _is_failed_program_metrics(metrics: Dict[str, Any]) -> bool:
     """Return True when child program metrics represent a failed or timed-out evaluation."""
-    if metrics.get("error") is not None or bool(metrics.get("timeout")):
+    if bool(metrics.get("timeout")):
         return True
     return is_failed_evaluation(metrics)
 
@@ -1700,9 +1700,10 @@ class ProcessParallelController:
                             # failure as "no improvement", so a run that never succeeded
                             # once would exit through the successful-plateau path
                             # (issue #294). Skip them: early stopping only counts
-                            # evaluations that actually produced a score. The "error" check
-                            # is presence-based (is not None) because evaluators signal
-                            # failures both with numeric ({"error": 0.0}) and string values.
+                            # evaluations that actually produced a score. Bare {"error": 0.0}
+                            # sentinels, non-zero/string errors, stage failures, and timeouts
+                            # are all rejected by is_failed_evaluation(), while a numeric
+                            # error=0.0 alongside a valid score remains eligible.
                             logger.debug(
                                 "Skipping failed evaluation from early stopping count at iteration %s",
                                 completed_iteration,
