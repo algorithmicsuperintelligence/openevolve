@@ -1305,12 +1305,15 @@ class ProgramDatabase:
         with open(program_path, "w") as f:
             f.write(json.dumps(program_dict))
 
-    def _calculate_feature_coords(self, program: Program) -> List[int]:
+    def _calculate_feature_coords(self, program: Program, update_stats: bool = True) -> List[int]:
         """
         Calculate feature coordinates for the MAP-Elites grid
 
         Args:
             program: Program to calculate features for
+            update_stats: Whether to record feature values in ``feature_stats`` and
+                diversity caches. Read-only callers such as inspiration sampling pass
+                ``False`` so sampling does not mutate scaling statistics.
 
         Returns:
             List of feature coordinates
@@ -1324,7 +1327,8 @@ class ProgramDatabase:
                 # Use custom metric from evaluator
                 score = program.metrics[dim]
                 # Update stats and scale
-                self._update_feature_stats(dim, score)
+                if update_stats:
+                    self._update_feature_stats(dim, score)
                 scaled_value = self._scale_feature_value(dim, score)
                 num_bins = self.feature_bins_per_dim.get(dim, self.feature_bins)
                 bin_idx = int(scaled_value * num_bins)
@@ -1334,15 +1338,19 @@ class ProgramDatabase:
             elif dim == "complexity":
                 # Use code length as complexity measure
                 complexity = len(program.code)
-                bin_idx = self._calculate_complexity_bin(complexity)
+                bin_idx = self._calculate_complexity_bin(complexity, update_stats=update_stats)
                 coords.append(bin_idx)
             elif dim == "diversity":
                 # Use cached diversity calculation with reference set
                 if len(self.programs) < 2:
                     bin_idx = 0
                 else:
-                    diversity = self._get_cached_diversity(program)
-                    bin_idx = self._calculate_diversity_bin(diversity)
+                    diversity = (
+                        self._get_cached_diversity(program)
+                        if update_stats
+                        else self._get_readonly_diversity(program)
+                    )
+                    bin_idx = self._calculate_diversity_bin(diversity, update_stats=update_stats)
                 coords.append(bin_idx)
             elif dim == "score":
                 # Use average of numeric metrics
@@ -1352,7 +1360,8 @@ class ProgramDatabase:
                     # Use fitness score for "score" dimension (consistent with rest of system)
                     avg_score = get_fitness_score(program.metrics, self.config.feature_dimensions)
                     # Update stats and scale
-                    self._update_feature_stats("score", avg_score)
+                    if update_stats:
+                        self._update_feature_stats("score", avg_score)
                     scaled_value = self._scale_feature_value("score", avg_score)
                     num_bins = self.feature_bins_per_dim.get("score", self.feature_bins)
                     bin_idx = int(scaled_value * num_bins)
@@ -1373,18 +1382,20 @@ class ProgramDatabase:
         )
         return coords
 
-    def _calculate_complexity_bin(self, complexity: int) -> int:
+    def _calculate_complexity_bin(self, complexity: int, update_stats: bool = True) -> int:
         """
         Calculate the bin index for a given complexity value using feature scaling.
 
         Args:
             complexity: The complexity value (code length)
+            update_stats: Whether to record the value in ``feature_stats``
 
         Returns:
             Bin index in range [0, self.feature_bins - 1]
         """
         # Update feature statistics
-        self._update_feature_stats("complexity", float(complexity))
+        if update_stats:
+            self._update_feature_stats("complexity", float(complexity))
 
         # Scale the value using configured method
         scaled_value = self._scale_feature_value("complexity", float(complexity))
@@ -1400,18 +1411,20 @@ class ProgramDatabase:
 
         return bin_idx
 
-    def _calculate_diversity_bin(self, diversity: float) -> int:
+    def _calculate_diversity_bin(self, diversity: float, update_stats: bool = True) -> int:
         """
         Calculate the bin index for a given diversity value using feature scaling.
 
         Args:
             diversity: The average fast code diversity to other programs
+            update_stats: Whether to record the value in ``feature_stats``
 
         Returns:
             Bin index in range [0, self.feature_bins - 1]
         """
         # Update feature statistics
-        self._update_feature_stats("diversity", diversity)
+        if update_stats:
+            self._update_feature_stats("diversity", diversity)
 
         # Scale the value using configured method
         scaled_value = self._scale_feature_value("diversity", diversity)
@@ -2121,19 +2134,36 @@ class ProgramDatabase:
         # Add diverse programs from within the island
         if len(inspirations) < n:
             remaining_slots = n - len(inspirations)
-
-            # Try to sample from different feature cells within the island
-            feature_coords = self._calculate_feature_coords(parent)
             nearby_programs = []
 
-            # Create a mapping of feature cells to island programs for efficient lookup
-            island_feature_map = {}
-            for prog_id in island_program_ids:
-                if prog_id in self.programs:
-                    prog = self.programs[prog_id]
-                    prog_coords = self._calculate_feature_coords(prog)
-                    cell_key = self._feature_coords_to_key(prog_coords)
+            # Prefer recorded MAP-Elites cell assignments so inspiration sampling
+            # stays read-only and does not append duplicate values to feature_stats.
+            island_feature_map: Dict[str, str] = {}
+            feature_coords: Optional[List[int]] = None
+            expected_dims = len(self.config.feature_dimensions)
+            for cell_key, prog_id in self.island_feature_maps[parent_island].items():
+                if prog_id in self.programs and prog_id in self.islands[parent_island]:
                     island_feature_map[cell_key] = prog_id
+                    if prog_id == parent.id:
+                        parsed_coords = [int(part) for part in cell_key.split("-")]
+                        if len(parsed_coords) == expected_dims:
+                            feature_coords = parsed_coords
+
+            # Compute coordinates read-only for any island members (or parents)
+            # not present in island_feature_maps (e.g. directly populated test DBs).
+            mapped_ids = set(island_feature_map.values())
+            unmapped_ids = [
+                pid for pid in island_program_ids if pid in self.programs and pid not in mapped_ids
+            ]
+            for prog_id in unmapped_ids:
+                prog = self.programs[prog_id]
+                prog_coords = self._calculate_feature_coords(prog, update_stats=False)
+                cell_key = self._feature_coords_to_key(prog_coords)
+                island_feature_map.setdefault(cell_key, prog_id)
+                if prog_id == parent.id:
+                    feature_coords = prog_coords
+            if feature_coords is None:
+                feature_coords = self._calculate_feature_coords(parent, update_stats=False)
 
             # Try to find programs from nearby feature cells within the island
             for _ in range(remaining_slots * 3):  # Try more times to find nearby programs
@@ -2683,6 +2713,20 @@ class ProgramDatabase:
         diversity = length_diff * 0.1 + line_diff * 10 + char_diff * 0.5
 
         return diversity
+
+    def _get_readonly_diversity(self, program: Program) -> float:
+        """Compute diversity against the current reference set without mutating caches."""
+        code_hash = hash(program.code)
+        cached = self.diversity_cache.get(code_hash)
+        if cached is not None:
+            return cached["value"]
+
+        diversity_scores = [
+            self._fast_code_diversity(program.code, ref_code)
+            for ref_code in self.diversity_reference_set
+            if ref_code != program.code
+        ]
+        return sum(diversity_scores) / max(1, len(diversity_scores)) if diversity_scores else 0.0
 
     def _get_cached_diversity(self, program: Program) -> float:
         """
