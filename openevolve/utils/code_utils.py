@@ -286,6 +286,28 @@ def _extract_standard_diffs(diff_text: str) -> List[Tuple[str, str]]:
     return blocks
 
 
+def _first_fenced_block(text: str, language_pattern: str) -> Optional[str]:
+    """
+    Return the content of the first fenced block, or None if its end is not clear
+
+    As in Markdown, a fence indented by four or more spaces relative to the opening
+    one does not close the block, so an example in a docstring stays part of the code.
+    """
+    opening = re.search(r"```" + language_pattern + r"[ \t]*\r?\n", text)
+    if opening is None:
+        return None
+    indent = text[text.rfind("\n", 0, opening.start()) + 1 : opening.start()]
+    if indent.strip():
+        return None
+    for fence in re.finditer(r"^([ \t]*)```([^\n]*)", text[opening.end() :], re.MULTILINE):
+        extra = fence.group(1).removeprefix(indent)
+        if fence.group(1).startswith(indent) and extra in ("", " ", "  ", "   "):
+            if fence.group(2).strip():
+                return None
+            return text[opening.end() : opening.end() + fence.start()]
+    return None
+
+
 def parse_full_rewrite(llm_response: str, language: str = "python") -> Optional[str]:
     """
     Extract a full rewrite from an LLM response
@@ -297,6 +319,10 @@ def parse_full_rewrite(llm_response: str, language: str = "python") -> Optional[
     Returns:
         Extracted code or None if not found
     """
+    block = _first_fenced_block(llm_response, re.escape(language))
+    if block is not None:
+        return block.strip()
+
     # Prefer matching a closing fence on its own line so triple backticks embedded inside
     # Python docstrings/string literals do not prematurely truncate the code block.
     standalone_lang_pattern = (
@@ -313,6 +339,10 @@ def parse_full_rewrite(llm_response: str, language: str = "python") -> Optional[
         return matches[0].strip()
 
     # Fallback to any code block, without its language tag if it has one
+    block = _first_fenced_block(llm_response, r"[^\s`]*")
+    if block is not None:
+        return block.strip()
+
     standalone_any_pattern = r"```(?:[^\s`]*[ \t]*\r?\n)?(.*?)\r?\n[ \t]*```[ \t]*(?:\r?\n|$)"
     matches = re.findall(standalone_any_pattern, llm_response, re.DOTALL)
     if matches:
