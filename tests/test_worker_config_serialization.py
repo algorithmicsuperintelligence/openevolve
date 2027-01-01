@@ -10,7 +10,7 @@ from dataclasses import fields
 os.environ.setdefault("OPENAI_API_KEY", "test")
 
 from openevolve import process_parallel as process_parallel_module
-from openevolve.config import Config, EvolutionTraceConfig
+from openevolve.config import Config, EvolutionTraceConfig, LLMModelConfig
 from openevolve.database import ProgramDatabase
 from openevolve.process_parallel import ProcessParallelController
 
@@ -58,6 +58,28 @@ class TestWorkerConfigSerialization(unittest.TestCase):
         self.config.early_stopping_metric = "accuracy"
         self.config.max_tasks_per_child = 4
         self.config.evolution_trace = EvolutionTraceConfig(enabled=True, format="json")
+        self.config.llm.models = [
+            LLMModelConfig(name="worker-model-a", api_key="key-a", weight=0.7),
+            LLMModelConfig(name="worker-model-b", api_key="key-b", weight=0.3),
+        ]
+        self.config.llm.evaluator_models = [
+            LLMModelConfig(name="judge-model", api_key="key-j", weight=1.0),
+        ]
+        self.config.llm.api_base = "http://localhost:9000/v1"
+        self.config.llm.api_key = "shared-key"
+        self.config.llm.api_type = "responses"
+        self.config.llm.provider = "custom_provider"
+        self.config.llm.system_message = "custom-system"
+        self.config.llm.temperature = 0.3
+        self.config.llm.top_p = 0.85
+        self.config.llm.max_tokens = 2048
+        self.config.llm.timeout = 45
+        self.config.llm.retries = 2
+        self.config.llm.retry_delay = 3
+        self.config.llm.random_seed = 777
+        self.config.llm.reasoning_effort = "high"
+        self.config.llm.manual_mode = True
+        self.config.llm._manual_queue_dir = "/tmp/openevolve-manual-queue"
 
     def tearDown(self):
         for name, value in self._saved_globals.items():
@@ -107,6 +129,46 @@ class TestWorkerConfigSerialization(unittest.TestCase):
                 self.assertEqual(
                     getattr(worker_config, field.name), getattr(self.config, field.name)
                 )
+
+    def test_llm_scalar_fields_round_trip(self):
+        """LLMConfig fields must reach workers instead of reverting to defaults"""
+        worker_config = self._round_trip()
+        default_llm = Config().llm
+        skipped = {
+            "models",
+            "evaluator_models",
+            "adaptive_ensemble",
+            "primary_model",
+            "primary_model_weight",
+            "secondary_model",
+            "secondary_model_weight",
+            "init_client",
+            "name",
+            "weight",
+            "max_budget_usd",
+            "max_ai_credits",
+            "allow_all_tools",
+            "_omit_temperature",
+        }
+
+        for field in fields(type(default_llm)):
+            if field.name in skipped:
+                continue
+            with self.subTest(field=field.name):
+                self.assertNotEqual(
+                    getattr(self.config.llm, field.name),
+                    getattr(default_llm, field.name),
+                    f"set a non-default value for 'llm.{field.name}'",
+                )
+                self.assertEqual(
+                    getattr(worker_config.llm, field.name),
+                    getattr(self.config.llm, field.name),
+                )
+
+        self.assertEqual(
+            [m.name for m in worker_config.llm.models], ["worker-model-a", "worker-model-b"]
+        )
+        self.assertEqual([m.name for m in worker_config.llm.evaluator_models], ["judge-model"])
 
 
 if __name__ == "__main__":

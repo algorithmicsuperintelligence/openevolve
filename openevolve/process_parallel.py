@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
-from openevolve.config import AdaptiveEnsembleConfig, Config, validate_result_timeout
+from openevolve.config import AdaptiveEnsembleConfig, Config, LLMConfig, validate_result_timeout
 from openevolve.database import Program, ProgramDatabase
 from openevolve.llm.bandit import BanditEnsembleScheduler, compute_bandit_reward
 from openevolve.llm.ensemble import add_usage, take_usage
@@ -1036,27 +1036,34 @@ class ProcessParallelController:
         saved_novelty_llm = config.database.novelty_llm
         config.database.novelty_llm = None
         try:
-            # Forward every remaining top-level field automatically. Listing them by hand
-            # let new fields fall back to their defaults in workers (issue #516)
+            # Forward every remaining top-level and LLM field automatically. Listing
+            # them by hand let fields fall back to their defaults in workers (issue #516).
             nested_sections = {"llm", "prompt", "database", "evaluator", "evolution_trace"}
             top_level = {
                 f.name: getattr(config, f.name)
                 for f in fields(Config)
                 if f.name not in nested_sections
             }
+            llm_special_fields = {
+                "models",
+                "evaluator_models",
+                "adaptive_ensemble",
+                "primary_model",
+                "primary_model_weight",
+                "secondary_model",
+                "secondary_model_weight",
+            }
+            llm_fields = {
+                f.name: getattr(config.llm, f.name)
+                for f in fields(LLMConfig)
+                if f.name not in llm_special_fields
+            }
 
             return {
                 "llm": {
+                    **llm_fields,
                     "models": [asdict(m) for m in config.llm.models],
                     "evaluator_models": [asdict(m) for m in config.llm.evaluator_models],
-                    "api_base": config.llm.api_base,
-                    "api_key": config.llm.api_key,
-                    "temperature": config.llm.temperature,
-                    "top_p": config.llm.top_p,
-                    "max_tokens": config.llm.max_tokens,
-                    "timeout": config.llm.timeout,
-                    "retries": config.llm.retries,
-                    "retry_delay": config.llm.retry_delay,
                     "adaptive_ensemble": (
                         asdict(config.llm.adaptive_ensemble)
                         if config.llm.adaptive_ensemble is not None
