@@ -105,6 +105,22 @@ class TestVisualizerCheckpoints(unittest.TestCase):
         self.assertEqual([node["id"] for node in data["nodes"]], ["seed"])
         self.assertTrue((output / "static").is_dir())
 
+    def test_static_export_keeps_script_tags_of_a_program_inside_the_data(self):
+        code = "<!-- <script> -->\n<script>draw();</script>\n"
+        program_path = self.checkpoint / "programs" / "seed.json"
+        program = json.loads(program_path.read_text(encoding="utf-8"))
+        program_path.write_text(json.dumps({**program, "code": code}), encoding="utf-8")
+        output = self.root / "static-export"
+        self.visualizer["run_static_export"](
+            SimpleNamespace(path=str(self.checkpoint), static_output=str(output))
+        )
+
+        # A browser ends the script at the first "</script>"
+        html = (output / "index.html").read_text(encoding="utf-8")
+        script = html.split("<script>window.STATIC_DATA = ", 1)[1].split("</script>", 1)[0]
+        self.assertNotIn("<", script)
+        self.assertEqual(json.loads(script.removesuffix(";"))["nodes"][0]["code"], code)
+
 
 if __name__ == "__main__":
     unittest.main()
