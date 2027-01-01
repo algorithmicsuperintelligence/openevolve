@@ -37,6 +37,12 @@ class TestArtifactDotKeys(unittest.TestCase):
 
         self.assertEqual(self.db.get_artifacts("p"), artifacts)
 
+    def test_keys_that_differ_in_dots_at_the_end_stay_apart(self):
+        # Windows drops these dots, so both would be stored in the file "log"
+        artifacts = {"log": "no dot", "log.": "a dot", "v1.2": "inner dot"}
+        self.db.store_artifacts("p", artifacts)
+        self.assertEqual(self.db.get_artifacts("p"), artifacts)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3158,14 +3158,15 @@ class ProgramDatabase:
         safe_key = "".join(
             c if c.isalnum() or c in "._-" else quote(c, safe="", errors="replace") for c in key
         )
+        # "." and ".." name a directory, and Windows drops dots at the end of any name:
+        # encode them (decoded on load)
+        stem = safe_key.rstrip(".")
+        safe_key = stem + "%2E" * (len(safe_key) - len(stem))
         if len(safe_key.encode("utf-8")) > 255:
             # Too long for a filename once encoded: drop those characters instead
-            safe_key = "".join(c for c in key if c.isalnum() or c in "._-")
+            safe_key = "".join(c for c in key if c.isalnum() or c in "._-").rstrip(".")
         if not safe_key:
             safe_key = "artifact"
-        if safe_key in (".", ".."):
-            # These name a directory, not a file: encode the dots (decoded on load)
-            safe_key = safe_key.replace(".", "%2E")
 
         # safe_key is one path component: separators are percent-encoded above
         file_path = os.path.join(artifact_dir, safe_key)
