@@ -162,6 +162,8 @@ def run_static_export(args):
 
     with app.app_context():
         data_json = jsonify(data).get_data(as_text=True)
+    # Programs and prompts can contain "</script>", which would end the script element here
+    data_json = data_json.replace("<", "\\u003c")
     inlined = f"<script>window.STATIC_DATA = {data_json};</script>"
 
     # Load index.html template
