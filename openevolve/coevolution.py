@@ -77,16 +77,14 @@ def _config_identity(config: Config) -> dict:
 def _write_checkpoint(path: Path, state: dict) -> None:
     # Commit both population references and the phase cursor together. A failed
     # phase leaves the previous checkpoint intact; external calls can be repeated.
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(state, stream, indent=2, allow_nan=False)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    temporary = Path(stream.name)
     try:
+        with stream:
+            json.dump(state, stream, indent=2, allow_nan=False)
         temporary.replace(path)
     finally:
+        # Windows can only delete the file after it was closed
         temporary.unlink(missing_ok=True)
 
 
