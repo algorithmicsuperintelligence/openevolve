@@ -5,6 +5,7 @@ import math
 import os
 import re as _re
 import shutil
+import sys
 from numbers import Number
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -281,6 +282,7 @@ if __name__ == "__main__":
 
     if args.static_output:
         run_static_export(args)
+        sys.exit(0)
 
     os.environ["EVOLVE_OUTPUT"] = args.path
     app.config["LOOPBACK_ONLY"] = _is_loopback(args.host)
