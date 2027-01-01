@@ -99,6 +99,36 @@ class TestRunIterationBudget(unittest.IsolatedAsyncioTestCase):
         self.evaluator.evaluate_program.assert_awaited_once()
         self.assertEqual(best.id, "child_1")
 
+    def interrupt_at(self, stop_iteration):
+        """Ask for a shutdown when stop_iteration is submitted, as the signal handler does"""
+
+        def submit(worker, iteration, *args):
+            if iteration == stop_iteration:
+                self.controller.parallel_controller.request_shutdown()
+            return self.complete_iteration(worker, iteration, *args)
+
+        self.executor.submit.side_effect = submit
+
+    async def test_interrupted_run_can_be_resumed(self):
+        # Two iterations are submitted at first. The third one follows the first result.
+        self.interrupt_at(3)
+        await self.controller.run(iterations=10)
+
+        checkpoints = self.workspace / "output" / "checkpoints"
+        self.assertEqual([path.name for path in checkpoints.iterdir()], ["checkpoint_1"])
+        self.assertTrue((checkpoints / "checkpoint_1" / "programs" / "child_1.json").exists())
+
+        self.executor.submit.reset_mock(side_effect=True)
+        self.executor.submit.side_effect = self.complete_iteration
+        await self.controller.run(iterations=2, checkpoint_path=str(checkpoints / "checkpoint_1"))
+        self.assertEqual([call.args[1] for call in self.executor.submit.call_args_list], [2, 3])
+
+    async def test_run_interrupted_before_the_first_result_saves_no_checkpoint(self):
+        self.interrupt_at(1)
+        await self.controller.run(iterations=10)
+
+        self.assertFalse((self.workspace / "output" / "checkpoints").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

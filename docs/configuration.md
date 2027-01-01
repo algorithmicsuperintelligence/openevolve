@@ -168,7 +168,7 @@ openevolve-run initial_program.py evaluator.py \
   --logger-prefix run1
 ```
 
-`--target-score` stops the run once `combined_score` reaches the value. `--checkpoint` resumes from a saved run. `--logger-prefix` keeps log output distinguishable across parallel runs (it logs as `run1.openevolve.*`).
+`--target-score` stops the run once `combined_score` reaches the value. `--checkpoint` resumes from a saved run. Ctrl+C or SIGTERM saves a checkpoint of the finished iterations before the run stops, so an interrupted run can be resumed too. `--logger-prefix` keeps log output distinguishable across parallel runs (it logs as `run1.openevolve.*`).
 
 ## Evolution Modes
 
