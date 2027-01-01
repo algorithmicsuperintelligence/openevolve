@@ -1,11 +1,15 @@
 """An integer metric can be too large for float(), such as a count from a combinatorial search"""
 
 import asyncio
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from openevolve.config import DatabaseConfig, EvaluatorConfig, PromptConfig
+from openevolve import OpenEvolve, cli
+from openevolve.config import Config, DatabaseConfig, EvaluatorConfig, PromptConfig
 from openevolve.database import Program, ProgramDatabase
 from openevolve.evaluator import Evaluator
 from openevolve.process_parallel import meets_target_score
@@ -70,6 +74,39 @@ class TestLargeIntegerMetrics(unittest.TestCase):
         database.add(Program(id="a", code="x = 1", metrics={"combined_score": -1.0}))
         database.add(Program(id="b", code="y = 22", metrics={"combined_score": HUGE, "s": 1.0}))
         self.assertEqual(database.best_program_id, "b")
+
+    def test_run_starts_without_combined_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "program.py"
+            program.write_text("x = 1\n")
+            evaluator = Path(directory) / "evaluator.py"
+            evaluator.write_text("def evaluate(path):\n    return {'states': 10**400, 's': 0.5}\n")
+            config = Config(evaluator=EvaluatorConfig(cascade_evaluation=False))
+            engine = OpenEvolve(str(program), str(evaluator), config, output_dir=directory)
+            with patch("openevolve.controller.ProcessParallelController") as controller:
+                controller.return_value.run_evolution = AsyncMock()
+                controller.return_value.produced_no_candidates = False
+                best = asyncio.run(engine.run(iterations=1))
+        self.assertEqual(best.metrics, {"states": HUGE, "s": 0.5})
+
+    def test_cli_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "program.py"
+            program.write_text("x = 1\n")
+            best = MagicMock(metrics={"combined_score": 0.5, "states": HUGE, "valid": True})
+            engine = MagicMock(output_dir=directory, run=AsyncMock(return_value=best))
+            output = io.StringIO()
+            with (
+                patch("sys.argv", ["openevolve-run", str(program), str(program)]),
+                patch.object(cli, "OpenEvolve", return_value=engine),
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+            ):
+                exit_code = asyncio.run(cli.main_async())
+        self.assertEqual(exit_code, 0, output.getvalue())
+        self.assertIn(
+            f"  combined_score: 0.5000\n  states: {HUGE}\n  valid: True\n", output.getvalue()
+        )
 
 
 if __name__ == "__main__":

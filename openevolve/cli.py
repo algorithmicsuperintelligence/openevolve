@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from openevolve import EvolutionFailedError, OpenEvolve
 from openevolve.config import Config, load_config
+from openevolve.utils.metrics_utils import fits_in_float
 
 logger = logging.getLogger(__name__)
 
@@ -234,7 +235,7 @@ async def main_async() -> int:
         print(f"Best program metrics:")
         for name, value in best_program.metrics.items():
             # Handle mixed types: format numbers as floats, others as strings
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if fits_in_float(value):
                 print(f"  {name}: {value:.4f}")
             else:
                 print(f"  {name}: {value}")
