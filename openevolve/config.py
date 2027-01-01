@@ -392,9 +392,14 @@ class LLMConfig(LLMModelConfig):
 
     def rebuild_models(self) -> None:
         """Rebuild the models list after primary_model/secondary_model field changes"""
-        # Clear existing models lists
+        # Judges set in the config are separate from the models that are replaced here. Without
+        # any, the list holds the evolution models themselves and has to follow them.
+        self.evaluator_models = [
+            judge
+            for judge in self.evaluator_models
+            if not any(judge is model for model in self.models)
+        ]
         self.models = []
-        self.evaluator_models = []
 
         # Re-run model generation logic from __post_init__
         if self.primary_model:
