@@ -106,6 +106,20 @@ class TestCodeUtils(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(extract_code_language(source), "rust")
 
+    def test_extract_code_language_go(self):
+        sources = [
+            'package main\n\nimport (\n\t"fmt"\n)\n\nfunc main() {\n\tfmt.Println(1)\n}\n',
+            'package main\r\n\r\nimport "fmt"\r\n\r\nfunc main() {}\r\n',
+            "package main\n\nfunc main() {}\n",
+            "// Package solver packs circles.\npackage solver // v2\n\nconst n = 3\n\n"
+            "func (s *Solver) Run() int { return n }\n",
+        ]
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(extract_code_language(source), "go")
+
+        self.assertNotEqual(extract_code_language("package demo\n\nfun main() {}\n"), "go")
+
     def test_parse_full_rewrite_line_endings(self):
         for newline in ("\n", "\r\n"):
             with self.subTest(newline=repr(newline)):
