@@ -12,6 +12,7 @@ import math
 import signal
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -264,6 +265,15 @@ class TestPhaseFailures(CoevolutionCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), sigterm_before)
         self.assertEqual(len(leaked), 1)
         close.assert_called()
+
+    def test_runs_in_a_worker_thread(self):
+        with (
+            patch("openevolve.coevolution.OpenEvolve.run", keep_best),
+            ThreadPoolExecutor(1) as executor,
+        ):
+            result = executor.submit(self.run_competition).result(timeout=30)
+        self.assertEqual(result.completed_phases, 2)
+        self.assertEqual(self.checkpoint()["completed_phases"], 2)
 
     def test_evolution_tracer_closed_after_phase(self):
         for spec in self.specs.values():

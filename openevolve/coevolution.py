@@ -8,6 +8,7 @@ import logging
 import math
 import signal
 import tempfile
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Tuple
@@ -239,7 +240,11 @@ async def _run_coevolution(
         if config.random_seed is not None:
             config.random_seed += phase
         old = state["populations"][name]
-        signals = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        signals = {}
+        # Python allows only the main thread to install signal handlers, and the engine
+        # does not replace them in any other thread.
+        if threading.current_thread() is threading.main_thread():
+            signals = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
         root_logger = logging.getLogger()
         handlers, level = set(root_logger.handlers), root_logger.level
         engine = None
