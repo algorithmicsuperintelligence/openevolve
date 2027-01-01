@@ -251,6 +251,9 @@ def _prepare_program(
     else:
         code = str(initial_program)
 
+    # Code in a triple-quoted string is often indented like the call around it
+    code = textwrap.dedent(code)
+
     # Ensure code has evolution markers if it doesn't already
     if "EVOLVE-BLOCK-START" not in code:
         # Wrap entire code in evolution block
