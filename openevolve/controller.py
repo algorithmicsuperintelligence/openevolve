@@ -3,6 +3,7 @@ Main controller for OpenEvolve
 """
 
 import asyncio
+import copy
 import logging
 import os
 import shutil
@@ -63,7 +64,7 @@ class OpenEvolve:
         population_strategy: Optional[PopulationStrategy] = None,
     ):
         # Load configuration (loaded in main_async)
-        self.config = config
+        self.config = self._own_config(config)
         self.island_selector = island_selector
         # A Config built in code never passes through Config.from_dict, so validate here too
         self.config.validate_evolution_mode()
@@ -248,6 +249,20 @@ class OpenEvolve:
 
         # Initialize improved parallel processing components
         self.parallel_controller = None
+
+    @staticmethod
+    def _own_config(config: Config) -> Config:
+        """Copy the parts of the config that this run fills in, such as the detected
+        language, the file suffix and the derived seeds, so that they do not become
+        explicit settings of the next run with the same config.
+        """
+        config = copy.copy(config)
+        config.prompt = copy.copy(config.prompt)
+        config.database = copy.copy(config.database)
+        config.llm = copy.copy(config.llm)
+        config.llm.models = [copy.copy(model) for model in config.llm.models]
+        config.llm.evaluator_models = [copy.copy(model) for model in config.llm.evaluator_models]
+        return config
 
     def _setup_logging(self) -> None:
         """Set up per-run logging attached to the 'openevolve' package logger.
