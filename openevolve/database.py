@@ -2580,13 +2580,20 @@ class ProgramDatabase:
             island_programs = [self.programs[pid] for pid in island if pid in self.programs]
 
             if island_programs:
-                scores = [
-                    get_fitness_score(p.metrics, self.config.feature_dimensions)
-                    for p in island_programs
+                # Exclude failed, timed-out, and non-finite evaluations so they cannot
+                # outscore valid negative solutions or poison IslandState with inf/NaN.
+                valid_scores = [
+                    rank[1] for p in island_programs if (rank := self._program_rank_key(p))[0] == 1
                 ]
 
-                best_score = max(scores) if scores else 0.0
-                avg_score = sum(scores) / len(scores) if scores else 0.0
+                best_score = max(valid_scores) if valid_scores else 0.0
+                avg_score = (
+                    safe_numeric_average(
+                        {str(idx): score for idx, score in enumerate(valid_scores)}
+                    )
+                    if valid_scores
+                    else 0.0
+                )
                 diversity = self._calculate_island_diversity(island_programs)
             else:
                 best_score = avg_score = diversity = 0.0
