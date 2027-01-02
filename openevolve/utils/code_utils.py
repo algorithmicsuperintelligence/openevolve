@@ -185,6 +185,67 @@ def enforce_evolve_blocks(original_code: str, new_code: str) -> str:
     return "".join(parts)
 
 
+def _join_lines_for_search(lines: List[str]) -> str:
+    """Join lines with leading and trailing '\\n' for exact line-boundary str.find."""
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def _find_sublist_lines(hay_joined: str, search_lines: List[str]) -> int:
+    """Find the first contiguous line-slice match using CPython's C str.find.
+
+    Because neither the lines in ``hay_joined`` nor ``search_lines`` contain
+    '\\n', matching ``'\\n' + '\\n'.join(search_lines) + '\\n'`` in ``hay_joined``
+    corresponds 1-to-1 with whole-line boundaries. The 0-based starting line
+    index equals ``hay_joined.count('\\n', 0, pos)``.
+    """
+    needle = "\n" + "\n".join(search_lines) + "\n"
+    pos = hay_joined.find(needle)
+    if pos < 0:
+        return -1
+    return hay_joined.count("\n", 0, pos)
+
+
+class _LineHaystack:
+    """Reusable exact + trailing-whitespace-insensitive line search index.
+
+    Builds the exact '\\n'-delimited haystack once and builds the rstripped
+    haystack lazily only if an exact search misses, avoiding O(L * S) repeated
+    rstrip() scans across multiple diff blocks.
+    """
+
+    __slots__ = ("_lines", "_exact_joined", "_stripped_joined")
+
+    def __init__(self, lines: List[str]) -> None:
+        self._lines = lines
+        self._exact_joined: Optional[str] = None
+        self._stripped_joined: Optional[str] = None
+
+    def find(self, search_lines: List[str]) -> int:
+        if not any(line.strip() for line in search_lines):
+            return -1 if any(line.strip() for line in self._lines) else 0
+        if len(search_lines) > len(self._lines):
+            return -1
+
+        exact = self._exact_joined
+        if exact is None:
+            exact = _join_lines_for_search(self._lines)
+            self._exact_joined = exact
+        idx = _find_sublist_lines(exact, search_lines)
+        if idx >= 0:
+            return idx
+
+        stripped = self._stripped_joined
+        if stripped is None:
+            stripped = _join_lines_for_search(list(map(str.rstrip, self._lines)))
+            self._stripped_joined = stripped
+        return _find_sublist_lines(stripped, list(map(str.rstrip, search_lines)))
+
+    def replace(self, start: int, old_count: int, new_lines: List[str]) -> None:
+        self._lines[start : start + old_count] = new_lines
+        self._exact_joined = None
+        self._stripped_joined = None
+
+
 def _find_search_lines(lines: List[str], search_lines: List[str]) -> int:
     """
     Find the first occurrence of search_lines in lines
@@ -198,16 +259,7 @@ def _find_search_lines(lines: List[str], search_lines: List[str]) -> int:
     if not any(line.strip() for line in search_lines):
         return -1 if any(line.strip() for line in lines) else 0
 
-    size = len(search_lines)
-    for i in range(len(lines) - size + 1):
-        if lines[i : i + size] == search_lines:
-            return i
-
-    stripped_search = [line.rstrip() for line in search_lines]
-    for i in range(len(lines) - size + 1):
-        if [line.rstrip() for line in lines[i : i + size]] == stripped_search:
-            return i
-    return -1
+    return _LineHaystack(lines).find(search_lines)
 
 
 def apply_diff(
@@ -378,6 +430,10 @@ def calculate_edit_distance(code1: str, code2: str) -> int:
     """
     Calculate the Levenshtein edit distance between two code snippets
 
+    Uses Myers' (1999) bit-parallel algorithm over Python arbitrary-precision
+    integers after trimming common prefix/suffix, running in O(m * ceil(n / w))
+    time and O(n) bits of memory instead of an O(m * n) 2D DP table.
+
     Args:
         code1: First code snippet
         code2: Second code snippet
@@ -388,26 +444,56 @@ def calculate_edit_distance(code1: str, code2: str) -> int:
     if code1 == code2:
         return 0
 
-    # Simple implementation of Levenshtein distance
-    m, n = len(code1), len(code2)
-    dp = [[0 for _ in range(n + 1)] for _ in range(m + 1)]
+    start = 0
+    end1, end2 = len(code1), len(code2)
+    min_len = end1 if end1 < end2 else end2
+    while start < min_len and code1[start] == code2[start]:
+        start += 1
+    while end1 > start and end2 > start and code1[end1 - 1] == code2[end2 - 1]:
+        end1 -= 1
+        end2 -= 1
 
-    for i in range(m + 1):
-        dp[i][0] = i
+    s1 = code1[start:end1]
+    s2 = code2[start:end2]
+    if len(s1) < len(s2):
+        s1, s2 = s2, s1
 
-    for j in range(n + 1):
-        dp[0][j] = j
+    m, n = len(s1), len(s2)
+    if n == 0:
+        return m
+    if n == 1:
+        return m - 1 if s2 in s1 else m
 
-    for i in range(1, m + 1):
-        for j in range(1, n + 1):
-            cost = 0 if code1[i - 1] == code2[j - 1] else 1
-            dp[i][j] = min(
-                dp[i - 1][j] + 1,  # deletion
-                dp[i][j - 1] + 1,  # insertion
-                dp[i - 1][j - 1] + cost,  # substitution
-            )
+    peq: Dict[str, int] = {}
+    bit = 1
+    for ch in s2:
+        peq[ch] = peq.get(ch, 0) | bit
+        bit <<= 1
 
-    return dp[m][n]
+    mask = (1 << n) - 1
+    pv = mask
+    mv = 0
+    score = n
+    high_bit = 1 << (n - 1)
+    peq_get = peq.get
+
+    for ch in s1:
+        eq = peq_get(ch, 0)
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        # Use mask ^ x (non-negative) instead of ~x to avoid signed big-int conversions
+        ph = mv | (mask ^ (xh | pv))
+        mh = pv & xh
+        if ph & high_bit:
+            score += 1
+        elif mh & high_bit:
+            score -= 1
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        pv = mh | (mask ^ (xv | ph))
+        mv = ph & xv
+
+    return score
 
 
 # C/C++ preprocessor includes, entry points, templates, and class inheritance,
@@ -490,6 +576,7 @@ def apply_diff_blocks(original_text: str, diff_blocks: List[Tuple[str, str]]) ->
 
     raw_lines = _split_lines_keepends(original_text)
     lines = [line.rstrip("\r\n") for line in raw_lines]
+    haystack = _LineHaystack(lines)
     default_eol = "\r\n" if "\r\n" in original_text else "\n"
     applied = 0
 
@@ -497,10 +584,11 @@ def apply_diff_blocks(original_text: str, diff_blocks: List[Tuple[str, str]]) ->
         search_lines = _split_lines_plain(search_text)
         replace_lines = _split_lines_plain(replace_text)
 
-        i = _find_search_lines(lines, search_lines)
+        i = haystack.find(search_lines)
         if i >= 0:
-            _replace_span(raw_lines, i, len(search_lines), replace_lines, default_eol)
-            lines[i : i + len(search_lines)] = replace_lines
+            old_count = len(search_lines)
+            _replace_span(raw_lines, i, old_count, replace_lines, default_eol)
+            haystack.replace(i, old_count, replace_lines)
             applied += 1
 
     return "".join(raw_lines), applied
@@ -520,6 +608,8 @@ def split_diffs_by_target(
     """
     code_lines = _split_lines_plain(code_text)
     desc_lines = _split_lines_plain(changes_description_text)
+    code_haystack = _LineHaystack(code_lines)
+    desc_haystack = _LineHaystack(desc_lines)
 
     code_blocks: List[Tuple[str, str]] = []
     desc_blocks: List[Tuple[str, str]] = []
@@ -528,8 +618,8 @@ def split_diffs_by_target(
     for search_text, replace_text in diff_blocks:
         search_lines = _split_lines_plain(search_text)
 
-        matches_code = _can_apply_linewise(code_lines, search_lines)
-        matches_desc = _can_apply_linewise(desc_lines, search_lines)
+        matches_code = bool(search_lines) and code_haystack.find(search_lines) >= 0
+        matches_desc = bool(search_lines) and desc_haystack.find(search_lines) >= 0
 
         if matches_code and matches_desc:
             raise ValueError(
