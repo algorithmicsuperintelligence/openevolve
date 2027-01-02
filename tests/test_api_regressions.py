@@ -514,6 +514,36 @@ class TestEvolveHelpers(unittest.TestCase):
             self.assertEqual(res["tests_passed"], 1)
             self.assertIn("expected", res["errors"][0])
 
+    def test_evolve_function_compares_arrays_in_dicts(self):
+        cases = [
+            (
+                np.array([3, 1, 2]),
+                {"sorted": np.array([1, 2, 3]), "ends": [np.array([1, 3])], "size": 3},
+            )
+        ]
+        with mock.patch.object(api, "run_evolution") as run:
+            evolve_function(sample_square, cases, iterations=1)
+        evaluate_program = self.evaluator_from(run)
+        program = """
+            import numpy as np
+
+            def sample_square(x):
+                s = np.sort(x)
+                return {}
+            """
+        results = {
+            "right": ("{'size': 3, 'sorted': s, 'ends': [s[[0, -1]]]}", 1),
+            "wrong_array": ("{'size': 3, 'sorted': x, 'ends': [s[[0, -1]]]}", 0),
+            "wrong_nested": ("{'size': 3, 'sorted': s, 'ends': [s[[0, 1]]]}", 0),
+            "missing_key": ("{'sorted': s, 'ends': [s[[0, -1]]]}", 0),
+            "not_a_dict": ("s", 0),
+        }
+        for name, (value, passed) in results.items():
+            with self.subTest(name):
+                res = evaluate_program(self.write(f"{name}.py", program.format(value)))
+                self.assertEqual(res["tests_passed"], passed)
+                self.assertEqual(len(res["errors"]), 1 - passed)
+
     def test_evolve_function_rejects_lambda(self):
         square = lambda x: x * x  # noqa: E731
         with mock.patch.object(api, "run_evolution") as run:

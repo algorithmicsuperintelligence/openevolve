@@ -466,9 +466,13 @@ def is_expected(result, expected):
     try:
         return bool(result == expected)
     except ValueError:
-        # Arrays compare element by element, also when they are inside a list or tuple
+        # Arrays compare element by element, also when they are inside a list, tuple or dict
         if isinstance(expected, (list, tuple)) and type(result) is type(expected):
             return len(result) == len(expected) and all(map(is_expected, result, expected))
+        if isinstance(expected, dict) and isinstance(result, dict):
+            return result.keys() == expected.keys() and all(
+                is_expected(result[key], expected[key]) for key in expected
+            )
         return np.array_equal(result, expected)
 
 def evaluate(program_path):
