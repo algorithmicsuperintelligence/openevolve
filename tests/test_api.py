@@ -5,6 +5,7 @@ import unittest
 import unittest.mock
 import tempfile
 import os
+import runpy
 from pathlib import Path
 
 from openevolve.api import (
@@ -70,6 +71,21 @@ class TestAPIFunctions(unittest.TestCase):
             self.assertIn("EVOLVE-BLOCK-END", content)
             self.assertIn("def test(): return 42", content)
     
+    def test_prepare_program_dedents_code_string(self):
+        """Code indented like the call around it, as in the docstrings, must run"""
+        for start, end in (("", ""), ("# EVOLVE-BLOCK-START", "# EVOLVE-BLOCK-END")):
+            with self.subTest(markers=bool(start)):
+                code = f"""
+                    {start}
+                    def solve(x):
+                        return x * 2
+                    {end}
+                """
+
+                result = _prepare_program(code, self.temp_dir, [])
+
+                self.assertEqual(runpy.run_path(result)["solve"](3), 6)
+
     def test_prepare_program_from_list(self):
         """Test _prepare_program with list of lines"""
         lines = ["def test():", "    return 42"]
