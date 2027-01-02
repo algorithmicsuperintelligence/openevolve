@@ -27,6 +27,12 @@ from openevolve.utils.trace_export_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _json_safe_key(key: Any) -> Any:
+    """Return a dictionary key that JSON accepts."""
+    native = _json_safe_artifacts(key)
+    return native if native is None or isinstance(native, (str, int, float)) else str(key)
+
+
 def _json_safe_artifacts(value: Any) -> Any:
     """Recursively normalize bytes and numpy payloads inside trace artifacts.
 
@@ -39,18 +45,23 @@ def _json_safe_artifacts(value: Any) -> Any:
     Evaluators also attach numpy payloads (grids, per-case scores) despite the
     type hint. Those are not JSON serializable either, and log_trace() swallows
     the resulting TypeError, silently stopping tracing for the rest of the run.
+    Any other object (a path, a date, an exception) is stored as its text.
     """
     if isinstance(value, np.generic):
-        return _json_safe_artifacts(value.item())
+        native = value.item()
+        # np.longdouble has no native type and returns itself
+        return str(native) if isinstance(native, np.generic) else _json_safe_artifacts(native)
     if isinstance(value, np.ndarray):
         return _json_safe_artifacts(value.tolist())
     if isinstance(value, bytes):
         return {"__bytes__": base64.b64encode(value).decode("ascii")}
     if isinstance(value, dict):
-        return {key: _json_safe_artifacts(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+        return {_json_safe_key(key): _json_safe_artifacts(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
         return [_json_safe_artifacts(item) for item in value]
-    return value
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    return str(value)
 
 
 @dataclass

@@ -6,6 +6,7 @@ import asyncio
 import os
 import tempfile
 import unittest
+from pathlib import PurePosixPath
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -117,6 +118,29 @@ class TestDatabaseArtifacts(unittest.TestCase):
                 "stderr": "residuals above tolerance",
                 "residuals": [0.5, 1.5],
                 "cases": [{"id": 3, "score": 0.25}],
+            },
+        )
+
+    def test_store_artifacts_that_json_does_not_know(self):
+        """Test that other objects are stored inline as text, and bytes stay bytes"""
+        artifacts = {
+            "failed_cases": {3},
+            "log": PurePosixPath("runs/7.log"),
+            "exception": ValueError("no solution"),
+            "cells": {(1, 2): b"\x00"},
+            "wide": np.longdouble(0.5),
+        }
+
+        self.database.store_artifacts(self.program.id, artifacts)
+
+        self.assertEqual(
+            self.database.get_artifacts(self.program.id),
+            {
+                "failed_cases": [3],
+                "log": "runs/7.log",
+                "exception": "no solution",
+                "cells": {"(1, 2)": b"\x00"},
+                "wide": "0.5",
             },
         )
 
