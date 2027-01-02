@@ -813,7 +813,9 @@ class TestDatabaseConfigPositionalCompatibility(unittest.TestCase):
 
         names = [f.name for f in fields(DatabaseConfig)]
         self.assertEqual(names[: len(UPSTREAM_DATABASE_FIELD_ORDER)], UPSTREAM_DATABASE_FIELD_ORDER)
-        self.assertEqual(names[len(UPSTREAM_DATABASE_FIELD_ORDER) :], ["lexicase_selection"])
+        self.assertEqual(
+            names[len(UPSTREAM_DATABASE_FIELD_ORDER) :], ["lexicase_selection", "pareto_selection"]
+        )
 
     def test_legacy_eleven_positional_args(self):
         # Exact call shape from the independent review (pre-fix: AttributeError).

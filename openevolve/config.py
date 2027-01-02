@@ -594,6 +594,94 @@ class LexicaseSelectionConfig:
             raise ValueError("database.lexicase_selection.seed must be an integer or null")
 
 
+VALID_PARETO_DIRECTIONS = ("min", "max")
+VALID_PARETO_SELECTION_MODES = ("nsga2_tournament", "front_weighted", "crowding_proportional")
+VALID_PARETO_INSPIRATION_STRATEGIES = ("default", "pareto_diverse")
+VALID_PARETO_ARCHIVE_STRATEGIES = ("default", "nsga2_crowding")
+
+
+def _pareto_float(name: str, value: Any) -> float:
+    """Check representability without rounding integer reference coordinates in storage."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            if math.isfinite(value):
+                return float(value)
+        except OverflowError:
+            pass
+    raise ValueError(
+        f"database.pareto_selection.{name} must be a finite number representable as a float"
+    )
+
+
+@dataclass
+class ParetoObjective:
+    """An evaluator metric and optional hypervolume reference in its original units."""
+
+    metric: str
+    direction: str
+    reference: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metric, str) or not self.metric.strip():
+            raise ValueError(
+                "database.pareto_selection.objectives[].metric must be a non-empty, non-whitespace string"
+            )
+        if self.direction not in VALID_PARETO_DIRECTIONS:
+            raise ValueError(
+                "database.pareto_selection.objectives[].direction must be 'min' or 'max'"
+            )
+        if self.reference is not None:
+            _pareto_float("objectives[].reference", self.reference)
+
+
+@dataclass
+class ParetoSelectionConfig:
+    """Opt-in NSGA-II parent selection and independent archive and inspiration policies."""
+
+    objectives: list[ParetoObjective] = field(default_factory=list)
+    selection_mode: str = "nsga2_tournament"
+    tournament_size: int = 2
+    front_decay: float = 0.5
+    inspiration_strategy: str = "default"
+    archive_strategy: str = "nsga2_crowding"
+    seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.objectives, list) or not self.objectives:
+            raise ValueError("database.pareto_selection.objectives must list at least one metric")
+        if not all(isinstance(obj, ParetoObjective) for obj in self.objectives):
+            raise ValueError(
+                "database.pareto_selection.objectives entries must be ParetoObjective instances"
+            )
+        seen = set()
+        for obj in self.objectives:
+            if obj.metric in seen:
+                raise ValueError(
+                    f"database.pareto_selection.objectives lists metric {obj.metric!r} twice"
+                )
+            seen.add(obj.metric)
+        for name, options in (
+            ("selection_mode", VALID_PARETO_SELECTION_MODES),
+            ("inspiration_strategy", VALID_PARETO_INSPIRATION_STRATEGIES),
+            ("archive_strategy", VALID_PARETO_ARCHIVE_STRATEGIES),
+        ):
+            if getattr(self, name) not in options:
+                raise ValueError(f"database.pareto_selection.{name} must be one of {options}")
+        if (
+            isinstance(self.tournament_size, bool)
+            or not isinstance(self.tournament_size, int)
+            or self.tournament_size < 2
+        ):
+            raise ValueError("database.pareto_selection.tournament_size must be an integer >= 2")
+        self.front_decay = _pareto_float("front_decay", self.front_decay)
+        if not 0 < self.front_decay <= 1:
+            raise ValueError("database.pareto_selection.front_decay must be in (0, 1]")
+        if self.seed is not None and (
+            isinstance(self.seed, bool) or not isinstance(self.seed, int)
+        ):
+            raise ValueError("database.pareto_selection.seed must be an integer or null")
+
+
 @dataclass
 class DatabaseConfig:
     """Configuration for the program database"""
@@ -661,10 +749,19 @@ class DatabaseConfig:
     embedding_api_base: Optional[str] = None
     similarity_threshold: float = 0.99
 
-    # Opt-in epsilon-lexicase parent selection; null keeps the default sampler
-    # and its random sequence unchanged. Deliberately the LAST field so every
-    # existing positional DatabaseConfig(...) call keeps its original meaning.
+    # Append opt-in selectors to preserve positional DatabaseConfig calls.
     lexicase_selection: Optional[LexicaseSelectionConfig] = None
+    pareto_selection: ParetoSelectionConfig | None = None
+
+    def __post_init__(self) -> None:
+        self.validate_selection()
+
+    def validate_selection(self) -> None:
+        """Also checked at database construction after any programmatic config changes."""
+        if self.lexicase_selection is not None and self.pareto_selection is not None:
+            raise ValueError(
+                "database.lexicase_selection and database.pareto_selection cannot both be set"
+            )
 
     def validate_island_initial_programs(self) -> None:
         """Check island_initial_programs against num_islands and the island 0 rule"""
@@ -934,6 +1031,32 @@ class Config:
                                 "Unknown database.lexicase_selection.cases keys: "
                                 + ", ".join(sorted(unknown))
                             )
+
+        if isinstance(db_dict, dict):
+            pareto = db_dict.get("pareto_selection")
+            if isinstance(pareto, dict):
+                unknown = set(pareto) - {f.name for f in fields(ParetoSelectionConfig)}
+                if unknown:
+                    raise ValueError(
+                        "Unknown database.pareto_selection keys: "
+                        + ", ".join(sorted(map(str, unknown)))
+                    )
+                objectives = pareto.get("objectives", [])
+                if not isinstance(objectives, list) or not objectives:
+                    raise ValueError(
+                        "database.pareto_selection.objectives must be a list with at least one metric"
+                    )
+                allowed = {f.name for f in fields(ParetoObjective)}
+                for entry in objectives:
+                    if isinstance(entry, dict):
+                        unknown = set(entry) - allowed
+                        if unknown:
+                            raise ValueError(
+                                "Unknown database.pareto_selection.objectives keys: "
+                                + ", ".join(sorted(map(str, unknown)))
+                            )
+            elif pareto is not None and not isinstance(pareto, ParetoSelectionConfig):
+                raise ValueError("database.pareto_selection must be a mapping or null")
 
         config: Config = dacite.from_dict(
             data_class=cls,

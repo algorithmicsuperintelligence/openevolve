@@ -145,6 +145,19 @@ database:
   exploitation_ratio: 0.7             # Ratio of exploitation vs random selection
   # Note: diversity_metric is fixed to "edit_distance" (feature_based not implemented)
 
+  # Optional Pareto selection. Use this or lexicase_selection, never both.
+  # References are optional and only used for hypervolume, in raw metric units.
+  # pareto_selection:
+  #   objectives:
+  #     - {metric: accuracy, direction: max, reference: 0.70}
+  #     - {metric: latency_ms, direction: min, reference: 100}
+  #   selection_mode: nsga2_tournament  # or front_weighted, crowding_proportional
+  #   tournament_size: 2                # integer >= 2
+  #   front_decay: 0.5                  # (0, 1] for the weighted modes
+  #   inspiration_strategy: default     # or pareto_diverse
+  #   archive_strategy: nsga2_crowding  # or default for the scalar archive
+  #   seed: null                        # falls back to database.random_seed
+
   # Feature map dimensions for MAP-Elites
   # Default if not specified: ["complexity", "diversity"]
   # 

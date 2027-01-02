@@ -278,6 +278,16 @@ def _worker_init(
                 "cases": [LexicaseCase(**case) for case in lexicase_dict["cases"]],
             }
         )
+    pareto_dict = database_dict.get("pareto_selection")
+    if isinstance(pareto_dict, dict):
+        from openevolve.config import ParetoObjective, ParetoSelectionConfig
+
+        database_dict["pareto_selection"] = ParetoSelectionConfig(
+            **{
+                **pareto_dict,
+                "objectives": [ParetoObjective(**obj) for obj in pareto_dict["objectives"]],
+            }
+        )
     database_config = DatabaseConfig(**database_dict)
     evaluator_config = EvaluatorConfig(**config_dict["evaluator"])
     evolution_trace_config = EvolutionTraceConfig(**config_dict["evolution_trace"])
@@ -1601,6 +1611,13 @@ class ProcessParallelController:
                                 trace_metadata["bandit_selection_probabilities"] = (
                                     self.bandit_scheduler.get_selection_probabilities()
                                 )
+
+                            summary = self.database.get_pareto_summary(island_id)
+                            if summary is not None:
+                                trace_metadata["pareto_front_size"] = summary["front_size"]
+                                volume = summary["hypervolume"]
+                                if volume is not None and math.isfinite(volume):
+                                    trace_metadata["pareto_hypervolume"] = volume
 
                             self.evolution_tracer.log_trace(
                                 iteration=completed_iteration,

@@ -552,8 +552,8 @@ same configuration continues the selection sequence.
 Fixed epsilon is in raw metric units — prefer `mad` when metric scales differ
 widely.
 
-`lexicase_selection` is the last field of `DatabaseConfig`, so existing
-positional `DatabaseConfig(...)` calls keep their original field meanings.
+`lexicase_selection` keeps its original position in `DatabaseConfig`.
+The optional `pareto_selection` field follows it, preserving existing positional calls.
 
 For custom logic, `PopulationStrategy(select_parent=...)` overrides the
 built-in selector. The hook receives the detached `PopulationSnapshot` and
@@ -567,6 +567,139 @@ an offline demo and the full paired-seed experiment harness. The example
 keeps holdout metrics out of the search entirely: its evaluator returns
 training metrics only, and holdout cases are scored separately after the run
 (`evaluate_holdout`), never feeding prompts, selection, or stopping.
+
+### Multi-objective Pareto (NSGA-II) selection
+
+Use Pareto selection when an improvement on one metric can come at a cost
+on another. For example, an evaluator might return both accuracy and latency.
+The following configuration lets fast programs and accurate programs compete
+for parent slots, even when neither is best on both measures.
+
+```yaml
+database:
+  archive_size: 50
+  pareto_selection:
+    objectives:
+      - {metric: accuracy, direction: max, reference: 0.70}
+      - {metric: latency_ms, direction: min, reference: 100}
+    selection_mode: nsga2_tournament
+    tournament_size: 2
+    front_decay: 0.5
+    inspiration_strategy: pareto_diverse
+    archive_strategy: nsga2_crowding
+    seed: 42
+```
+
+List at least one objective. Each needs a unique, nonblank evaluator metric
+name and a direction of `min` or `max`. Each optional `reference` is a finite
+number in the original metric units. References affect hypervolume only.
+Unknown keys in this block or its objectives raise an error. Choose either
+`pareto_selection` or `lexicase_selection`. Omitting both or setting them to
+`null` keeps the default sampler, archive, random sequence, logs and checkpoint layout.
+
+**Ranking and diversity**
+
+A program dominates another when it is at least as good on every objective
+and strictly better on at least one. The first front (rank 0) contains all
+undominated programs. Removing it reveals rank 1, and so on. Equal vectors
+share a rank. NSGA-II sorting takes O(M N²) time for M objectives and N
+candidates. Only listed objectives enter the comparison. Scalar fitness
+still governs the default MAP-Elites cells, best program, stopping and migration.
+
+For example, programs A (0.90, 60 ms) and B (0.80, 30 ms) both reach rank 0.
+C (0.80, 70 ms) falls to rank 1 because both A and B dominate it. Within
+each front, crowding distance sums the gaps between adjacent neighbors on
+each axis divided by that axis's finite range. Larger distances favor sparse
+regions. The two endpoints of a varying axis receive infinite distance, as
+does its only finite member if the others are missing. A constant axis shared
+by multiple members contributes zero. Sorting uses program IDs to resolve ties.
+
+**Parent draws**
+
+| `selection_mode` | How one parent is chosen |
+| --- | --- |
+| `nsga2_tournament` (default) | Draw distinct contestants, prefer lower rank, then greater crowding distance. Break exact ties uniformly. |
+| `front_weighted` | Give rank r weight `front_decay ** r`, then sample uniformly within the selected front. |
+| `crowding_proportional` | Give each candidate its rank weight multiplied by a within-front crowding factor. |
+
+`tournament_size` defaults to 2 and must be an integer of at least 2. It is
+capped at the available population. Both weighted modes accept
+`0 < front_decay <= 1` (default 0.5). At 0.5, each successive rank gets
+half the previous rank's weight. At 1, rank has no effect on the weights.
+The crowding factor is one plus the distance divided by the largest finite
+distance in that front, with a factor of three for infinite distance. When
+there is no positive finite distance, the factors are one and two respectively.
+
+**Islands, inspirations and archive**
+
+Both single and parallel parent draws use live members of the requested
+island. Empty islands and islands containing only stale IDs fall back to
+the existing global sampler without invoking Pareto parent selection on
+another island. Migration continues to copy programs between islands.
+
+- `inspiration_strategy: default` keeps the usual sampler. `pareto_diverse`
+  ranks the island again after excluding the parent. It fills whole fronts in
+  decreasing crowding order. For a partial front it starts with a high-crowding
+  program, preferring one that improves on the parent on any axis. Each next
+  pick maximizes its distance to the nearest pick in that front, using
+  normalized objective values.
+- `archive_strategy: nsga2_crowding` (default when enabled) considers the
+  current global archive plus the new program. It fills `archive_size` slots
+  by rank, retaining the least crowded members of the last front that fits
+  only partially. A displaced MAP-Elites cell owner can remain archived.
+  Under population pressure, the default eviction policy prefers to remove
+  unarchived programs within each MAP-Elites tier. The population limit still
+  applies. Set `archive_size: 0` to disable storage or choose `default` for the
+  scalar archive.
+- A `PopulationStrategy` hook for `select_parent`, `select_inspirations` or
+  `archive` takes precedence for that decision alone.
+
+**Numeric safety and hypervolume**
+
+Missing values, booleans, non-numeric values, NaN and infinities count as
+worst on that axis and do not widen crowding ranges. Failed evaluations
+count as missing on every axis. Listing `error` explicitly allows numeric
+error measurements. An error string, `error: true`, a timeout or a false or
+zero cascade stage flag still marks the run as failed. Integer comparisons
+remain exact beyond the range of double precision. Mixed integer and float gaps use rational arithmetic,
+and overflowing float spans are rescaled before normalization.
+
+Set a reference worse than the results of interest on every axis. Hypervolume
+measures the union of the boxes between that reference and complete programs
+strictly better than it on every axis. In the example above, A covers
+`(0.90 - 0.70) × (100 - 60) = 8`. B adds another
+`(0.80 - 0.70) × (60 - 30) = 3`, for a total of 11. C adds nothing.
+Keep the reference and units fixed when comparing runs.
+
+The calculation uses an interval in one dimension, an O(N log N) sweep in
+two, and exact recursive slicing (HSO) above two. An empty qualifying set
+gives zero. Missing references and results too large for a float give
+`None` (JSON `null`). In four or more dimensions, more than 64 distinct
+qualifying non-dominated points also give `None` to bound the cost of exact
+slicing. Python callers can raise `max_exact_high_dim_points` in
+`openevolve.pareto.compute_hypervolume` and override `reference_point`
+by metric name or in objective order.
+
+**Monitoring and resume**
+
+`ProgramDatabase.get_pareto_front()` returns programs in ID order.
+`get_pareto_summary()` on the database or `OpenEvolve` reports
+`front_size`, `num_fronts`, `total_candidates`, `frontier_ids`,
+`hypervolume` and raw `objective_ranges` on the first front. Pass
+`island_idx` to scope either query to one island. Global summaries cover
+all stored programs, including archive members. Island status logs include
+the global frontier. Evolution traces record the child's island-specific
+`pareto_front_size` and, when available, `pareto_hypervolume`.
+
+`seed` is an optional integer and defaults to `database.random_seed`.
+Only parent draws advance the isolated RNG. Checkpoints store its validated
+state in `metadata.json` under `pareto_rng_state`. Resuming with the same
+configuration continues the draw sequence. Older checkpoints without this
+key load with the initialized selector, and corrupt states raise `ValueError`.
+Each enabled controller checkpoint also writes `pareto_frontier.json` with
+the global summary and a `frontier` list containing each program's ID,
+generation, discovery iteration, metrics and island. The controller replaces
+this file atomically and writes non-finite metric values as JSON `null`.
 
 ## Artifacts
 
