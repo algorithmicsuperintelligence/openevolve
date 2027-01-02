@@ -6,43 +6,84 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
+# Number of serialized JSONL lines batched per TextIOWrapper/GzipFile write.
+_JSONL_WRITE_BATCH_SIZE = 128
 
-def export_traces_jsonl(
-    traces: List[Any], output_path: Union[str, Path], compress: bool = False
+
+def _resolve_jsonl_path(output_path: Union[str, Path], compress: bool) -> Path:
+    """Return the target JSONL path, appending ``.gz`` when compressing."""
+    path = Path(output_path)
+    if compress and path.suffix != ".gz":
+        path = path.with_suffix(path.suffix + ".gz")
+    return path
+
+
+def _write_jsonl_stream(
+    traces: Iterable[Any], output_path: Path, mode: str, compress: bool
 ) -> None:
-    """
-    Export traces to JSONL format (one JSON object per line)
-
-    Args:
-        traces: List of trace objects with to_dict() method
-        output_path: Path to save the JSONL file
-        compress: Whether to compress the output with gzip
-    """
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    """Serialize traces with C ``json.dumps`` and write in batched chunks."""
+    batch: List[str] = []
+    batch_size = _JSONL_WRITE_BATCH_SIZE
 
     if compress:
         import gzip
 
-        if not output_path.suffix == ".gz":
-            output_path = output_path.with_suffix(output_path.suffix + ".gz")
-        open_func = gzip.open
-        mode = "wt"
+        open_func: Any = gzip.open
+        open_mode = mode + "t"
     else:
         open_func = open
-        mode = "w"
+        open_mode = mode
 
-    with open_func(output_path, mode) as f:
+    with open_func(output_path, open_mode, encoding="utf-8") as f:
+        write = f.write
         for trace in traces:
             trace_dict = trace.to_dict() if hasattr(trace, "to_dict") else trace
-            json.dump(trace_dict, f)
-            f.write("\n")
+            batch.append(json.dumps(trace_dict))
+            if len(batch) >= batch_size:
+                write("\n".join(batch) + "\n")
+                batch.clear()
+        if batch:
+            write("\n".join(batch) + "\n")
 
-    logger.info(f"Exported {len(traces)} traces to {output_path}")
+
+def export_traces_jsonl(
+    traces: Iterable[Any], output_path: Union[str, Path], compress: bool = False
+) -> int:
+    """
+    Export traces to JSONL format (one JSON object per line)
+
+    Args:
+        traces: Iterable of trace objects with to_dict() method or dicts
+        output_path: Path to save the JSONL file
+        compress: Whether to compress the output with gzip
+
+    Returns:
+        Number of traces written
+    """
+    resolved_path = _resolve_jsonl_path(output_path, compress)
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(traces, (list, tuple)):
+        trace_list = traces
+        _write_jsonl_stream(trace_list, resolved_path, "w", compress)
+        count = len(trace_list)
+    else:
+        count = 0
+
+        def _counting_iter():
+            nonlocal count
+            for item in traces:
+                count += 1
+                yield item
+
+        _write_jsonl_stream(_counting_iter(), resolved_path, "w", compress)
+
+    logger.info(f"Exported {count} traces to {resolved_path}")
+    return count
 
 
 def export_traces_json(
@@ -74,8 +115,8 @@ def export_traces_json(
     output_data["metadata"].setdefault("total_traces", len(trace_dicts))
     output_data["metadata"].setdefault("exported_at", time.time())
 
-    with open(output_path, "w") as f:
-        json.dump(output_data, f, indent=2)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(json.dumps(output_data, indent=2))
 
     logger.info(f"Exported {len(traces)} traces to {output_path}")
 
@@ -166,6 +207,43 @@ def export_traces_hdf5(
     logger.info(f"Exported {len(traces)} traces to {output_path}")
 
 
+def append_traces_jsonl(
+    traces: Iterable[Any], output_path: Union[str, Path], compress: bool = False
+) -> int:
+    """
+    Append a batch of traces to a JSONL file in a single file open and gzip stream.
+
+    Args:
+        traces: Iterable of trace objects with to_dict() method or dicts
+        output_path: Path to the JSONL file
+        compress: Whether the file is compressed with gzip
+
+    Returns:
+        Number of traces appended
+    """
+    if isinstance(traces, (list, tuple)):
+        trace_list = traces
+        if not trace_list:
+            return 0
+        resolved_path = _resolve_jsonl_path(output_path, compress)
+        resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_jsonl_stream(trace_list, resolved_path, "a", compress)
+        return len(trace_list)
+
+    resolved_path = _resolve_jsonl_path(output_path, compress)
+    resolved_path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+
+    def _counting_iter():
+        nonlocal count
+        for item in traces:
+            count += 1
+            yield item
+
+    _write_jsonl_stream(_counting_iter(), resolved_path, "a", compress)
+    return count
+
+
 def append_trace_jsonl(trace: Any, output_path: Union[str, Path], compress: bool = False) -> None:
     """
     Append a single trace to a JSONL file
@@ -175,24 +253,7 @@ def append_trace_jsonl(trace: Any, output_path: Union[str, Path], compress: bool
         output_path: Path to the JSONL file
         compress: Whether the file is compressed with gzip
     """
-    output_path = Path(output_path)
-
-    if compress:
-        import gzip
-
-        if not output_path.suffix == ".gz":
-            output_path = output_path.with_suffix(output_path.suffix + ".gz")
-        open_func = gzip.open
-        mode = "at"
-    else:
-        open_func = open
-        mode = "a"
-
-    trace_dict = trace.to_dict() if hasattr(trace, "to_dict") else trace
-
-    with open_func(output_path, mode) as f:
-        json.dump(trace_dict, f)
-        f.write("\n")
+    append_traces_jsonl((trace,), output_path, compress=compress)
 
 
 def load_traces_jsonl(input_path: Union[str, Path], compress: bool = False) -> List[Dict[str, Any]]:
@@ -217,11 +278,13 @@ def load_traces_jsonl(input_path: Union[str, Path], compress: bool = False) -> L
         open_func = open
         mode = "r"
 
-    traces = []
-    with open_func(input_path, mode) as f:
+    loads = json.loads
+    traces: List[Dict[str, Any]] = []
+    append = traces.append
+    with open_func(input_path, mode, encoding="utf-8") as f:
         for line in f:
-            if line.strip():
-                traces.append(json.loads(line))
+            if line and not line.isspace():
+                append(loads(line))
 
     return traces
 
