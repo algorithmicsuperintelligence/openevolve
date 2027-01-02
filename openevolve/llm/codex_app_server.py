@@ -95,8 +95,12 @@ class _AppServerSession:
         self._messages: "queue.Queue[Any]" = queue.Queue()
         self._pending: "deque[Any]" = deque()
         self._stderr_tail = stderr_tail
+        self._stderr_text = ""
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
+        # An app-server that logs more than the pipe holds would block until someone reads it
+        self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stderr_reader.start()
 
     def _read_stdout(self) -> None:
         try:
@@ -113,12 +117,18 @@ class _AppServerSession:
         finally:
             self._messages.put(None)  # EOF sentinel
 
-    def stderr_summary(self) -> str:
+    def _read_stderr(self) -> None:
         try:
-            raw = (self.proc.stderr.read() or "") if self.proc.stderr else ""
+            for line in self.proc.stderr or ():
+                self._stderr_text = (self._stderr_text + line)[-self._stderr_tail :]
         except (ValueError, OSError):
-            raw = ""
-        return raw.strip()[-self._stderr_tail :]
+            pass
+
+    def stderr_summary(self) -> str:
+        """The end of what the app-server wrote to stderr so far"""
+        # After an exit the rest arrives at once; a running app-server never ends the stream
+        self._stderr_reader.join(timeout=1)
+        return self._stderr_text.strip()
 
     def request(self, method: str, params: Optional[Dict[str, Any]], deadline: float) -> Any:
         """Send a request and block until its response arrives or time runs out."""

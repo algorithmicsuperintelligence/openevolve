@@ -77,5 +77,51 @@ class TestCodexShutdown(unittest.TestCase):
         self._check_shutdown(ignore_termination=True)
 
 
+class TestCodexStderr(unittest.TestCase):
+    def _start(self, script):
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        session = _AppServerSession(process)
+        self.addCleanup(session.close)
+        return session
+
+    def test_server_that_logs_a_lot_still_answers(self):
+        session = self._start(
+            "import json, sys\n"
+            "request = json.loads(sys.stdin.readline())\n"
+            "sys.stderr.write('log line\\n' * 50000)\n"
+            "print(json.dumps({'id': request['id'], 'result': 'answer'}))\n"
+            "sys.stdin.readline()\n"
+        )
+
+        self.assertEqual(session.request("initialize", {}, time.monotonic() + 10), "answer")
+
+    def test_stderr_summary_does_not_wait_for_a_running_server(self):
+        session = self._start(
+            "import sys, time\n"
+            "print('first', file=sys.stderr)\n"
+            'print(\'{"method":"ready"}\')\n'
+            "time.sleep(8)\n"
+        )
+        session.next_message(time.monotonic() + 5)
+
+        start = time.monotonic()
+        summary = session.stderr_summary()
+
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(summary, "first")
+
+    def test_error_of_a_server_that_exited_ends_with_its_last_output(self):
+        session = self._start("import sys; sys.exit('x' * 200000 + ' not logged in')")
+
+        with self.assertRaisesRegex(RuntimeError, "not logged in$"):
+            session.next_message(time.monotonic() + 10)
+
+
 if __name__ == "__main__":
     unittest.main()
