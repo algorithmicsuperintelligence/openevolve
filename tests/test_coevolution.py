@@ -202,6 +202,45 @@ class TestCoevolution(unittest.TestCase):
                 generate.assert_not_called()
                 self.assertEqual((self.output / "coevolution.json").read_bytes(), before)
 
+    def test_failed_programs_do_not_end_the_run(self):
+        """Neither a broken child nor one that fails against later opponents stops a phase"""
+        seen = []
+
+        def evaluate(path, name, opponents):
+            code = Path(path).read_text()
+            if code == "nan":
+                return {"combined_score": float("nan")}
+            if code == "2" and opponents[-1].code == "3":
+                raise ValueError("cannot play this opponent")
+            return {"combined_score": float(int(code))}
+
+        async def evolve(engine, iterations):
+            seen.append(sorted(p.code for p in engine.database.programs.values()))
+            for code in ("broken", "nan", str(len(seen))):
+                program = Program(id=f"{code}-{len(seen)}", code=code)
+                program.metrics = await engine.evaluator.evaluate_program(code, program.id)
+                program.metadata["parent_metrics"] = {"combined_score": float("nan")}
+                engine.database.add(program, target_island=1)
+            return engine.database.get(program.id)
+
+        with patch("openevolve.coevolution.OpenEvolve.run", evolve):
+            result = run_coevolution(
+                self.specs,
+                evaluate,
+                output_dir=str(self.output),
+                evaluation_id="test-game-v1",
+                rounds=3,
+                iterations_per_phase=1,
+            )
+
+        self.assertEqual(result.completed_phases, 6)
+        # Blue moves first in each round. Red's "2" fails once blue has "3".
+        self.assertEqual(seen[3], ["0"])
+        state = json.loads((self.output / "coevolution.json").read_text())
+        self.assertEqual(state["history"][3]["refreshed_programs"], 1)
+        saved = [p["code"] for v in state["populations"].values() for p in v["programs"]]
+        self.assertFalse({"broken", "nan"} & set(saved), saved)
+
     def test_failed_champion_with_finite_score_does_not_advance_phase(self):
         with patch("openevolve.coevolution.OpenEvolve.run", self.evolve):
             self.run_competition(rounds=1)
