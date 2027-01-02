@@ -742,7 +742,12 @@ class Evaluator:
             finally:
                 # Clean up temporary file
                 if os.path.exists(temp_file_path):
-                    os.unlink(temp_file_path)
+                    try:
+                        os.unlink(temp_file_path)
+                    except OSError as e:
+                        # Windows keeps a file that a timed-out evaluation still has open.
+                        # That must not replace the result of the evaluation.
+                        logger.warning(f"Could not delete {temp_file_path}: {e}")
 
         # All retries failed
         logger.error(
