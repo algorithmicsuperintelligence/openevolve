@@ -435,6 +435,12 @@ _RUST_SIGNATURE = re.compile(
 )
 
 
+# A Go file has a package clause without a semicolon, and functions or quoted imports.
+# Kotlin and Scala packages have no semicolon either, but neither has those
+_GO_PACKAGE = re.compile(r"^package[ \t]+\w+[ \t]*(//[^\n]*)?\r?$", re.MULTILINE)
+_GO_FUNC_OR_IMPORT = re.compile(r"^(func[ \t]|import[ \t]*[\"(])", re.MULTILINE)
+
+
 def extract_code_language(code: str) -> str:
     """
     Try to determine the language of a code snippet
@@ -446,6 +452,10 @@ def extract_code_language(code: str) -> str:
         Detected language or "unknown"
     """
     # Look for common language signatures
+    # Go imports also match the Python and JavaScript signatures, and its package
+    # clause the Java one.
+    if _GO_PACKAGE.search(code) and _GO_FUNC_OR_IMPORT.search(code):
+        return "go"
     # Java imports, C++ classes, and JavaScript ES module imports/classes also
     # match Python's generic import and class signatures.
     if (
