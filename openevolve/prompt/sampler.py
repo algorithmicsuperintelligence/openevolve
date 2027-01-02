@@ -2,6 +2,7 @@
 Prompt sampling for OpenEvolve
 """
 
+import itertools
 import logging
 import math
 import random
@@ -211,15 +212,19 @@ class PromptSampler:
     def _format_metrics(self, metrics: Dict[str, float]) -> str:
         """Format metrics for the prompt using safe formatting"""
         # Use safe formatting to handle mixed numeric and string values
-        formatted_parts = []
+        formatted_parts: List[str] = []
+        append = formatted_parts.append
         for name, value in metrics.items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            t = type(value)
+            if t is float:
+                append(f"- {name}: {value:.4f}")
+            elif t is int or (not isinstance(value, bool) and isinstance(value, (int, float))):
                 try:
-                    formatted_parts.append(f"- {name}: {value:.4f}")
+                    append(f"- {name}: {value:.4f}")
                 except (ValueError, TypeError, OverflowError):
-                    formatted_parts.append(f"- {name}: {value}")
+                    append(f"- {name}: {value}")
             else:
-                formatted_parts.append(f"- {name}: {value}")
+                append(f"- {name}: {value}")
         return "\n".join(formatted_parts)
 
     def _identify_improvement_areas(
@@ -287,222 +292,243 @@ class PromptSampler:
         current_program: Optional[str] = None,
     ) -> str:
         """Format the evolution history for the prompt"""
-        # Get templates
-        history_template = self.template_manager.get_template("evolution_history")
-        previous_attempt_template = self.template_manager.get_template("previous_attempt")
-        top_program_template = self.template_manager.get_template("top_program")
-
-        def template_for(code: str) -> str:
-            if current_program and code == current_program:
-                return self.template_manager.get_template("current_program_reference")
-            return top_program_template
+        # Get templates and loop-invariant fragments once
+        tm = self.template_manager
+        get_fragment = tm.get_fragment
+        history_template = tm.get_template("evolution_history")
+        previous_attempt_template = tm.get_template("previous_attempt")
+        top_program_template = tm.get_template("top_program")
+        current_ref_template = (
+            tm.get_template("current_program_reference")
+            if current_program
+            else top_program_template
+        )
 
         # Format previous attempts (most recent first)
-        previous_attempts_str = ""
+        previous_attempt_parts: List[str] = []
+        prev_append = previous_attempt_parts.append
         limit = self.config.num_previous_attempts
         if limit is None:
             limit = 3
-        selected_previous = previous_programs[-limit:] if limit else []
+        selected_previous = previous_programs[-limit:] if limit else ()
+        total_previous = len(previous_programs)
 
-        for i, program in enumerate(reversed(selected_previous)):
-            attempt_number = len(previous_programs) - i
-            changes = program.get("changes_description") or program.get("metadata", {}).get(
-                "changes", self.template_manager.get_fragment("attempt_unknown_changes")
-            )
+        if selected_previous:
+            unknown_changes = get_fragment("attempt_unknown_changes")
+            all_improved_frag = get_fragment("attempt_all_metrics_improved")
+            all_regressed_frag = get_fragment("attempt_all_metrics_regressed")
+            mixed_metrics_frag = get_fragment("attempt_mixed_metrics")
+            no_comparable_frag = get_fragment("attempt_no_comparable_metrics")
 
-            # Format performance metrics using safe formatting:
-            # Booleans are flags, not numeric scores; format as literal 'True' / 'False'
-            # rather than floating point numbers (e.g., avoid 'valid: 1.0000').
-            performance_parts = []
-            for name, value in program.get("metrics", {}).items():
-                if isinstance(value, bool):
-                    performance_parts.append(f"{name}: {value}")
-                elif isinstance(value, (int, float)):
-                    try:
-                        performance_parts.append(f"{name}: {value:.4f}")
-                    except (ValueError, TypeError, OverflowError):
-                        performance_parts.append(f"{name}: {value}")
-                else:
-                    performance_parts.append(f"{name}: {value}")
-            performance_str = ", ".join(performance_parts)
+            for i, program in enumerate(reversed(selected_previous)):
+                attempt_number = total_previous - i
+                changes = program.get("changes_description")
+                if not changes:
+                    meta = program.get("metadata")
+                    changes = (meta.get("changes") if meta else None) or unknown_changes
 
-            # Determine outcome based on comparison with parent (only numeric metrics)
-            parent_metrics = program.get("metadata", {}).get("parent_metrics") or {}
+                program_metrics = program.get("metrics") or {}
 
-            # Safely compare only numeric metrics
-            program_metrics = program.get("metrics", {})
-
-            # Check if all numeric metrics improved
-            numeric_comparisons_improved = []
-            numeric_comparisons_regressed = []
-
-            for m in program_metrics:
-                prog_value = program_metrics.get(m, 0)
-                parent_value = parent_metrics.get(m)
-
-                # Only compare genuine numeric metrics. Boolean flags (which subclass int
-                # in Python) such as valid=False -> valid=True must not be treated as
-                # numeric improvements (+1.0), and NaN values must not distort comparisons.
-                if (
-                    isinstance(prog_value, (int, float))
-                    and not isinstance(prog_value, bool)
-                    and isinstance(parent_value, (int, float))
-                    and not isinstance(parent_value, bool)
-                ):
-                    try:
-                        prog_float = float(prog_value)
-                        parent_float = float(parent_value)
-                        if not math.isnan(prog_float) and not math.isnan(parent_float):
-                            if prog_float > parent_float:
-                                numeric_comparisons_improved.append(True)
-                            else:
-                                numeric_comparisons_improved.append(False)
-
-                            if prog_float < parent_float:
-                                numeric_comparisons_regressed.append(True)
-                            else:
-                                numeric_comparisons_regressed.append(False)
-                    except (ValueError, TypeError, OverflowError):
-                        continue
-
-            # Determine outcome based on numeric comparisons
-            if numeric_comparisons_improved and all(numeric_comparisons_improved):
-                outcome = self.template_manager.get_fragment("attempt_all_metrics_improved")
-            elif numeric_comparisons_regressed and all(numeric_comparisons_regressed):
-                outcome = self.template_manager.get_fragment("attempt_all_metrics_regressed")
-            elif numeric_comparisons_improved:
-                outcome = self.template_manager.get_fragment("attempt_mixed_metrics")
-            else:
-                outcome = self.template_manager.get_fragment("attempt_no_comparable_metrics")
-
-            previous_attempts_str += (
-                previous_attempt_template.format(
-                    attempt_number=attempt_number,
-                    changes=changes,
-                    performance=performance_str,
-                    outcome=outcome,
-                )
-                + "\n\n"
-            )
-
-        # Format top programs
-        top_programs_str = ""
-        selected_top = top_programs[: min(self.config.num_top_programs, len(top_programs))]
-
-        for i, program in enumerate(selected_top):
-            use_changes = self.config.programs_as_changes_description
-            program_code = (
-                program.get("changes_description", "") if use_changes else program.get("code", "")
-            )
-            if not program_code:
-                program_code = "<missing changes_description>" if use_changes else ""
-
-            # Calculate fitness score (prefers combined_score, excludes feature dimensions)
-            score = get_fitness_score(program.get("metrics", {}), feature_dimensions or [])
-
-            # Extract key features (this could be more sophisticated)
-            key_features = program.get("key_features", [])
-            if not key_features:
-                key_features = []
-                for name, value in program.get("metrics", {}).items():
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                # Format performance metrics using safe formatting:
+                # Booleans are flags, not numeric scores; format as literal 'True' / 'False'
+                # rather than floating point numbers (e.g., avoid 'valid: 1.0000').
+                performance_parts: List[str] = []
+                perf_append = performance_parts.append
+                for name, value in program_metrics.items():
+                    t = type(value)
+                    if t is float:
+                        perf_append(f"{name}: {value:.4f}")
+                    elif t is bool or isinstance(value, bool):
+                        perf_append(f"{name}: {value}")
+                    elif t is int or isinstance(value, (int, float)):
                         try:
-                            key_features.append(
-                                self.template_manager.get_fragment("top_program_metrics_prefix")
-                                + f" {name} ({value:.4f})"
-                            )
+                            perf_append(f"{name}: {value:.4f}")
                         except (ValueError, TypeError, OverflowError):
-                            key_features.append(
-                                self.template_manager.get_fragment("top_program_metrics_prefix")
-                                + f" {name} ({value})"
-                            )
+                            perf_append(f"{name}: {value}")
                     else:
-                        key_features.append(
-                            self.template_manager.get_fragment("top_program_metrics_prefix")
-                            + f" {name} ({value})"
-                        )
+                        perf_append(f"{name}: {value}")
+                performance_str = ", ".join(performance_parts)
 
-            key_features_str = ", ".join(key_features)
+                # Determine outcome based on comparison with parent (only numeric metrics)
+                meta = program.get("metadata")
+                parent_metrics = (meta.get("parent_metrics") if meta else None) or None
+                compared = 0
+                improved = 0
+                regressed = 0
+                if parent_metrics:
+                    for m, prog_value in program_metrics.items():
+                        parent_value = parent_metrics.get(m)
+                        if parent_value is None:
+                            continue
+                        tp = type(prog_value)
+                        tq = type(parent_value)
+                        if tp is float and tq is float:
+                            if math.isnan(prog_value) or math.isnan(parent_value):
+                                continue
+                            compared += 1
+                            if prog_value > parent_value:
+                                improved += 1
+                            elif prog_value < parent_value:
+                                regressed += 1
+                        elif (
+                            tp is int
+                            or (
+                                not isinstance(prog_value, bool)
+                                and isinstance(prog_value, (int, float))
+                            )
+                        ) and (
+                            tq is int
+                            or (
+                                not isinstance(parent_value, bool)
+                                and isinstance(parent_value, (int, float))
+                            )
+                        ):
+                            try:
+                                prog_float = float(prog_value)
+                                parent_float = float(parent_value)
+                            except (ValueError, TypeError, OverflowError):
+                                continue
+                            if math.isnan(prog_float) or math.isnan(parent_float):
+                                continue
+                            compared += 1
+                            if prog_float > parent_float:
+                                improved += 1
+                            elif prog_float < parent_float:
+                                regressed += 1
 
-            top_programs_str += (
-                template_for(program_code).format(
-                    program_number=i + 1,
-                    score=f"{score:.4f}",
-                    language=("text" if self.config.programs_as_changes_description else language),
-                    program_snippet=program_code,
-                    key_features=key_features_str,
-                )
-                + "\n\n"
-            )
+                if compared > 0 and improved == compared:
+                    outcome = all_improved_frag
+                elif compared > 0 and regressed == compared:
+                    outcome = all_regressed_frag
+                elif improved > 0:
+                    outcome = mixed_metrics_frag
+                else:
+                    outcome = no_comparable_frag
 
-        # Format diverse programs using num_diverse_programs config
-        diverse_programs_str = ""
-        diverse_programs: List[Dict[str, Any]] = []
-        if (
-            self.config.num_diverse_programs > 0
-            and len(top_programs) > self.config.num_top_programs
-        ):
-            # Skip the top programs we already included
-            remaining_programs = top_programs[self.config.num_top_programs :]
-
-            # Sample diverse programs from the remaining
-            num_diverse = min(self.config.num_diverse_programs, len(remaining_programs))
-            if num_diverse > 0:
-                # Use random sampling to get diverse programs
-                diverse_programs = random.sample(remaining_programs, num_diverse)
-
-                diverse_programs_str += (
-                    "\n\n## "
-                    + self.template_manager.get_fragment("diverse_programs_title")
+                prev_append(
+                    previous_attempt_template.format(
+                        attempt_number=attempt_number,
+                        changes=changes,
+                        performance=performance_str,
+                        outcome=outcome,
+                    )
                     + "\n\n"
                 )
 
+        # Format top programs and diverse programs
+        use_changes = self.config.programs_as_changes_description
+        program_language = "text" if use_changes else language
+        missing_code = "<missing changes_description>" if use_changes else ""
+        feat_dims = feature_dimensions or []
+        num_top = self.config.num_top_programs
+        selected_top = top_programs[: min(num_top, len(top_programs))]
+
+        top_program_parts: List[str] = []
+        if selected_top:
+            top_append = top_program_parts.append
+            top_metrics_prefix = get_fragment("top_program_metrics_prefix")
+            for i, program in enumerate(selected_top):
+                program_code = (
+                    program.get("changes_description", "")
+                    if use_changes
+                    else program.get("code", "")
+                )
+                if not program_code:
+                    program_code = missing_code
+
+                metrics = program.get("metrics") or {}
+                score = get_fitness_score(metrics, feat_dims)
+
+                key_features = program.get("key_features")
+                if not key_features:
+                    kf_parts: List[str] = []
+                    kf_append = kf_parts.append
+                    for name, value in metrics.items():
+                        t = type(value)
+                        if t is float:
+                            kf_append(f"{top_metrics_prefix} {name} ({value:.4f})")
+                        elif t is int or (
+                            not isinstance(value, bool) and isinstance(value, (int, float))
+                        ):
+                            try:
+                                kf_append(f"{top_metrics_prefix} {name} ({value:.4f})")
+                            except (ValueError, TypeError, OverflowError):
+                                kf_append(f"{top_metrics_prefix} {name} ({value})")
+                        else:
+                            kf_append(f"{top_metrics_prefix} {name} ({value})")
+                    key_features_str = ", ".join(kf_parts)
+                else:
+                    key_features_str = ", ".join(key_features)
+
+                tmpl = (
+                    current_ref_template
+                    if (current_program and program_code == current_program)
+                    else top_program_template
+                )
+                top_append(
+                    tmpl.format(
+                        program_number=i + 1,
+                        score=f"{score:.4f}",
+                        language=program_language,
+                        program_snippet=program_code,
+                        key_features=key_features_str,
+                    )
+                    + "\n\n"
+                )
+
+        # Format diverse programs using num_diverse_programs config
+        diverse_parts: List[str] = []
+        diverse_programs: List[Dict[str, Any]] = []
+        if self.config.num_diverse_programs > 0 and len(top_programs) > num_top:
+            # Skip the top programs we already included
+            remaining_programs = top_programs[num_top:]
+            num_diverse = min(self.config.num_diverse_programs, len(remaining_programs))
+            if num_diverse > 0:
+                diverse_programs = random.sample(remaining_programs, num_diverse)
+                diverse_parts.append("\n\n## " + get_fragment("diverse_programs_title") + "\n\n")
+                div_append = diverse_parts.append
+                div_metrics_prefix = get_fragment("diverse_program_metrics_prefix")
                 for i, program in enumerate(diverse_programs):
-                    use_changes = self.config.programs_as_changes_description
                     program_code = (
                         program.get("changes_description", "")
                         if use_changes
                         else program.get("code", "")
                     )
                     if not program_code:
-                        program_code = "<missing changes_description>" if use_changes else ""
+                        program_code = missing_code
 
-                    # Calculate fitness score (prefers combined_score, excludes feature dimensions)
-                    score = get_fitness_score(program.get("metrics", {}), feature_dimensions or [])
+                    metrics = program.get("metrics") or {}
+                    score = get_fitness_score(metrics, feat_dims)
 
-                    # Extract key features
-                    key_features = program.get("key_features", [])
+                    key_features = program.get("key_features")
                     if not key_features:
-                        key_features = [
-                            self.template_manager.get_fragment("diverse_program_metrics_prefix")
-                            + f" {name}"
-                            for name in list(program.get("metrics", {}).keys())[
-                                :2
-                            ]  # Just first 2 metrics
-                        ]
+                        key_features_str = ", ".join(
+                            f"{div_metrics_prefix} {name}" for name in itertools.islice(metrics, 2)
+                        )
+                    else:
+                        key_features_str = ", ".join(key_features)
 
-                    key_features_str = ", ".join(key_features)
-
-                    diverse_programs_str += (
-                        template_for(program_code).format(
+                    tmpl = (
+                        current_ref_template
+                        if (current_program and program_code == current_program)
+                        else top_program_template
+                    )
+                    div_append(
+                        tmpl.format(
                             program_number=f"D{i + 1}",
                             score=f"{score:.4f}",
-                            language=(
-                                "text" if self.config.programs_as_changes_description else language
-                            ),
+                            language=program_language,
                             program_snippet=program_code,
                             key_features=key_features_str,
                         )
                         + "\n\n"
                     )
 
-        # Combine top and diverse programs
-        combined_programs_str = top_programs_str + diverse_programs_str
-
         # Deduplicate: drop inspirations already shown in the top/diverse sections so
         # the same program does not appear twice in the prompt (GitHub issue #452).
         shown_ids = {p.get("id") for p in selected_top if p.get("id") is not None}
-        shown_ids |= {p.get("id") for p in diverse_programs if p.get("id") is not None}
+        if diverse_programs:
+            shown_ids.update(p.get("id") for p in diverse_programs if p.get("id") is not None)
         deduped_inspirations = [
             p for p in inspirations if p.get("id") is None or p.get("id") not in shown_ids
         ]
@@ -511,6 +537,9 @@ class PromptSampler:
         inspirations_section_str = self._format_inspirations_section(
             deduped_inspirations[: self.config.num_inspirations], language, feature_dimensions
         )
+
+        previous_attempts_str = "".join(previous_attempt_parts)
+        combined_programs_str = "".join(top_program_parts) + "".join(diverse_parts)
 
         # Combine into full history
         return history_template.format(
@@ -539,34 +568,37 @@ class PromptSampler:
             return ""
 
         # Get templates
-        inspirations_section_template = self.template_manager.get_template("inspirations_section")
-        inspiration_program_template = self.template_manager.get_template("inspiration_program")
+        tm = self.template_manager
+        inspirations_section_template = tm.get_template("inspirations_section")
+        inspiration_program_template = tm.get_template("inspiration_program")
+        use_changes = self.config.programs_as_changes_description
+        program_language = "text" if use_changes else language
+        missing_code = "<missing changes_description>" if use_changes else ""
+        feat_dims = feature_dimensions or []
 
-        inspiration_programs_str = ""
+        inspiration_parts: List[str] = []
+        append = inspiration_parts.append
 
         for i, program in enumerate(inspirations):
-            use_changes = self.config.programs_as_changes_description
             program_code = (
                 program.get("changes_description", "") if use_changes else program.get("code", "")
             )
             if not program_code:
-                program_code = "<missing changes_description>" if use_changes else ""
+                program_code = missing_code
 
-            # Calculate fitness score (prefers combined_score, excludes feature dimensions)
-            score = get_fitness_score(program.get("metrics", {}), feature_dimensions or [])
-
-            # Determine program type based on metadata and score
-            program_type = self._determine_program_type(program, feature_dimensions or [])
+            # Calculate fitness score once and reuse for program type classification
+            score = get_fitness_score(program.get("metrics") or {}, feat_dims)
+            program_type = self._classify_program_type(program, score)
 
             # Extract unique features (emphasizing diversity rather than just performance)
             unique_features = self._extract_unique_features(program)
 
-            inspiration_programs_str += (
+            append(
                 inspiration_program_template.format(
                     program_number=i + 1,
                     score=f"{score:.4f}",
                     program_type=program_type,
-                    language=("text" if self.config.programs_as_changes_description else language),
+                    language=program_language,
                     program_snippet=program_code,
                     unique_features=unique_features,
                 )
@@ -574,8 +606,28 @@ class PromptSampler:
             )
 
         return inspirations_section_template.format(
-            inspiration_programs=inspiration_programs_str.strip()
+            inspiration_programs="".join(inspiration_parts).strip()
         )
+
+    def _classify_program_type(self, program: Dict[str, Any], score: float) -> str:
+        """Classify an inspiration program using a precomputed fitness score."""
+        metadata = program.get("metadata") or {}
+        get_fragment = self.template_manager.get_fragment
+
+        if metadata.get("diverse", False):
+            return get_fragment("inspiration_type_diverse")
+        if metadata.get("migrant", False):
+            return get_fragment("inspiration_type_migrant")
+        if metadata.get("random", False):
+            return get_fragment("inspiration_type_random")
+        if score >= 0.8:
+            return get_fragment("inspiration_type_score_high_performer")
+        elif score >= 0.6:
+            return get_fragment("inspiration_type_score_alternative")
+        elif score >= 0.4:
+            return get_fragment("inspiration_type_score_experimental")
+        else:
+            return get_fragment("inspiration_type_score_exploratory")
 
     def _determine_program_type(
         self, program: Dict[str, Any], feature_dimensions: Optional[List[str]] = None
@@ -589,25 +641,26 @@ class PromptSampler:
         Returns:
             String describing the program type
         """
-        metadata = program.get("metadata", {})
-        score = get_fitness_score(program.get("metrics", {}), feature_dimensions or [])
+        metadata = program.get("metadata") or {}
+        get_fragment = self.template_manager.get_fragment
 
-        # Check metadata for explicit type markers
+        # Check metadata for explicit type markers before computing score
         if metadata.get("diverse", False):
-            return self.template_manager.get_fragment("inspiration_type_diverse")
+            return get_fragment("inspiration_type_diverse")
         if metadata.get("migrant", False):
-            return self.template_manager.get_fragment("inspiration_type_migrant")
+            return get_fragment("inspiration_type_migrant")
         if metadata.get("random", False):
-            return self.template_manager.get_fragment("inspiration_type_random")
-        # Classify based on score ranges
+            return get_fragment("inspiration_type_random")
+
+        score = get_fitness_score(program.get("metrics") or {}, feature_dimensions or [])
         if score >= 0.8:
-            return self.template_manager.get_fragment("inspiration_type_score_high_performer")
+            return get_fragment("inspiration_type_score_high_performer")
         elif score >= 0.6:
-            return self.template_manager.get_fragment("inspiration_type_score_alternative")
+            return get_fragment("inspiration_type_score_alternative")
         elif score >= 0.4:
-            return self.template_manager.get_fragment("inspiration_type_score_experimental")
+            return get_fragment("inspiration_type_score_experimental")
         else:
-            return self.template_manager.get_fragment("inspiration_type_score_exploratory")
+            return get_fragment("inspiration_type_score_exploratory")
 
     def _extract_unique_features(self, program: Dict[str, Any]) -> str:
         """
@@ -619,10 +672,12 @@ class PromptSampler:
         Returns:
             String describing unique aspects of the program
         """
-        features = []
+        features: List[str] = []
+        append = features.append
+        get_fragment = self.template_manager.get_fragment
 
         # Extract from metadata if available
-        metadata = program.get("metadata", {})
+        metadata = program.get("metadata") or {}
         if "changes" in metadata:
             changes = metadata["changes"]
             if (
@@ -631,62 +686,60 @@ class PromptSampler:
                 and len(changes) < self.config.include_changes_under_chars
             ):
                 # The features share one line, but a summary has a line for each edit
-                features.append(
-                    self.template_manager.get_fragment("inspiration_changes_prefix")
-                    + f" {' '.join(changes.split())}"
-                )
+                joined_changes = " ".join(changes.split())
+                append(get_fragment("inspiration_changes_prefix") + f" {joined_changes}")
 
         # Analyze metrics for standout characteristics
-        metrics = program.get("metrics", {})
+        metrics = program.get("metrics") or {}
         for metric_name, value in metrics.items():
-            if fits_in_float(value) and not math.isnan(value):
+            t = type(value)
+            if t is float:
+                if not math.isnan(value):
+                    if value >= 0.9:
+                        append(
+                            get_fragment(
+                                "inspiration_metrics_excellent",
+                                metric_name=metric_name,
+                                value=value,
+                            )
+                        )
+                    elif value <= 0.3:
+                        append(
+                            get_fragment("inspiration_metrics_alternative", metric_name=metric_name)
+                        )
+            elif fits_in_float(value) and not math.isnan(value):
                 if value >= 0.9:
-                    features.append(
-                        self.template_manager.get_fragment(
+                    append(
+                        get_fragment(
                             "inspiration_metrics_excellent", metric_name=metric_name, value=value
                         )
                     )
                 elif value <= 0.3:
-                    features.append(
-                        self.template_manager.get_fragment(
-                            "inspiration_metrics_alternative", metric_name=metric_name
-                        )
-                    )
+                    append(get_fragment("inspiration_metrics_alternative", metric_name=metric_name))
 
         # Code-based features (simple heuristics)
         code = program.get("code", "")
         if code:
             code_lower = code.lower()
             if "class" in code_lower and "def __init__" in code_lower:
-                features.append(self.template_manager.get_fragment("inspiration_code_with_class"))
+                append(get_fragment("inspiration_code_with_class"))
             if "numpy" in code_lower or "np." in code_lower:
-                features.append(self.template_manager.get_fragment("inspiration_code_with_numpy"))
+                append(get_fragment("inspiration_code_with_numpy"))
             if "for" in code_lower and "while" in code_lower:
-                features.append(
-                    self.template_manager.get_fragment("inspiration_code_with_mixed_iteration")
-                )
-            if (
-                self.config.concise_implementation_max_lines
-                and len(code.split("\n")) <= self.config.concise_implementation_max_lines
-            ):
-                features.append(
-                    self.template_manager.get_fragment("inspiration_code_with_concise_line")
-                )
-            elif (
-                self.config.comprehensive_implementation_min_lines
-                and len(code.split("\n")) >= self.config.comprehensive_implementation_min_lines
-            ):
-                features.append(
-                    self.template_manager.get_fragment("inspiration_code_with_comprehensive_line")
-                )
+                append(get_fragment("inspiration_code_with_mixed_iteration"))
+            line_count = code.count("\n") + 1
+            concise_max = self.config.concise_implementation_max_lines
+            if concise_max and line_count <= concise_max:
+                append(get_fragment("inspiration_code_with_concise_line"))
+            else:
+                comp_min = self.config.comprehensive_implementation_min_lines
+                if comp_min and line_count >= comp_min:
+                    append(get_fragment("inspiration_code_with_comprehensive_line"))
 
         # Default if no specific features found
         if not features:
             program_type = self._determine_program_type(program)
-            features.append(
-                f"{program_type} "
-                + self.template_manager.get_fragment("inspiration_no_features_postfix")
-            )
+            append(f"{program_type} " + get_fragment("inspiration_no_features_postfix"))
 
         # Use num_top_programs as limit for features (similar to how we limit programs)
         feature_limit = self.config.num_top_programs
