@@ -28,7 +28,7 @@ from contextlib import suppress
 from dataclasses import replace
 from multiprocessing.pool import RemoteTraceback
 from multiprocessing.util import Finalize
-from typing import Any, Callable, Collection, List, Optional, Set, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Set, Tuple
 
 import cloudpickle
 import numpy as np
@@ -48,6 +48,13 @@ TERM_GRACE = 5.0
 LOOK_INTERVAL = 0.05
 SEARCH_INTERVAL = 1.0
 
+_DEFAULT_PPID = psutil.Process.ppid
+_DEFAULT_CREATE_TIME = psutil.Process.create_time
+_DEFAULT_PROCESS_ITER = psutil.process_iter
+_DEFAULT_GETPGID = getattr(os, "getpgid", None)
+_CLK_TCK = os.sysconf("SC_CLK_TCK") if sys.platform == "linux" else 0
+_PROC_O_RDONLY = os.O_RDONLY
+
 
 def _start_time(process: psutil.Process) -> float:
     """When the process started, or 0 if that cannot be found out any more."""
@@ -57,13 +64,33 @@ def _start_time(process: psutil.Process) -> float:
         return 0.0
 
 
-def _tree(roots: Collection[psutil.Process]) -> Set[psutil.Process]:
-    """The roots, all their descendants, and the process groups that these lead.
+def _read_proc_starttime(proc_dir_fd: int, pid_name: str) -> Optional[int]:
+    """Read field 22 (starttime in clock ticks since boot) from /proc/<pid>/stat."""
+    try:
+        fd = os.open(pid_name + "/stat", _PROC_O_RDONLY, dir_fd=proc_dir_fd)
+    except OSError:
+        return None
+    try:
+        data = os.read(fd, 1024)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    rparen = data.rfind(b")")
+    if rparen == -1:
+        return None
+    parts = data[rparen + 2 :].split()
+    if len(parts) <= 19:
+        return None
+    return int(parts[19])
 
-    Numbers of ended processes are used again. So a process belongs to its parent or group
-    leader only if it is younger. Without this check, a search can reach programs of the user.
-    """
-    followers = defaultdict(list)
+
+def _tree_psutil(
+    roots: Collection[psutil.Process],
+    waiting: List[psutil.Process],
+) -> Set[psutil.Process]:
+    """Generic psutil process-tree traversal (used on non-Linux or when patched in tests)."""
+    followers: Dict[int, List[psutil.Process]] = defaultdict(list)
     for process in psutil.process_iter():
         if process.pid == 0:
             continue  # os.getpgid(0) is the group of the caller, not of process 0
@@ -73,7 +100,6 @@ def _tree(roots: Collection[psutil.Process]) -> Set[psutil.Process]:
                 followers[os.getpgid(process.pid)].append(process)
 
     members: Set[psutil.Process] = set()
-    waiting = [root for root in roots if _start_time(root) and not _lost_its_number(root)]
     while waiting:
         leader = waiting.pop()
         if leader not in members:
@@ -81,6 +107,131 @@ def _tree(roots: Collection[psutil.Process]) -> Set[psutil.Process]:
             start = _start_time(leader)
             waiting += [p for p in followers[leader.pid] if _start_time(p) >= start]
     return members
+
+
+def _tree_procfs(
+    waiting: List[psutil.Process],
+) -> Optional[Set[psutil.Process]]:
+    """Linux fast path: scan /proc/<pid>/stat via dir_fd and build Process only for members."""
+    proc_open = os.open
+    proc_read = os.read
+    proc_close = os.close
+    find = bytes.find
+    rfind = bytes.rfind
+    try:
+        dfd = proc_open("/proc", _PROC_O_RDONLY)
+    except OSError:
+        return None
+
+    followers: Dict[bytes, List[str]] = {}
+    get_followers = followers.get
+    try:
+        for name in os.listdir(dfd):
+            c0 = name[0]
+            if c0 < "0" or c0 > "9" or name == "0":
+                continue
+            try:
+                fd = proc_open(name + "/stat", _PROC_O_RDONLY, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                data = proc_read(fd, 1024)
+            except OSError:
+                continue
+            finally:
+                proc_close(fd)
+            rparen = rfind(data, b")")
+            if rparen == -1:
+                continue
+            s1 = find(data, b" ", rparen + 2)
+            if s1 == -1:
+                continue
+            s2 = find(data, b" ", s1 + 1)
+            if s2 == -1:
+                continue
+            s3 = find(data, b" ", s2 + 1)
+            ppid_key = data[s1 + 1 : s2]
+            pgrp_key = data[s2 + 1 : s3] if s3 != -1 else data[s2 + 1 :]
+
+            bucket = get_followers(ppid_key)
+            if bucket is None:
+                followers[ppid_key] = [name]
+            else:
+                bucket.append(name)
+            if pgrp_key != ppid_key:
+                grp_bucket = get_followers(pgrp_key)
+                if grp_bucket is None:
+                    followers[pgrp_key] = [name]
+                else:
+                    grp_bucket.append(name)
+
+        members: Set[psutil.Process] = set()
+        accepted_pids: Set[int] = {root.pid for root in waiting}
+        clk_tck = float(_CLK_TCK)
+        boot_time = psutil.boot_time()
+        while waiting:
+            leader = waiting.pop()
+            if leader in members:
+                continue
+            members.add(leader)
+            pid_name = str(leader.pid)
+            candidates = get_followers(pid_name.encode())
+            if not candidates:
+                continue
+            leader_start = _start_time(leader)
+            leader_ticks = _read_proc_starttime(dfd, pid_name)
+            if (
+                leader_ticks is not None
+                and abs((boot_time + leader_ticks / clk_tck) - leader_start) > 2.0
+            ):
+                leader_ticks = None
+            for cand_name in candidates:
+                if cand_name == "0" or cand_name == pid_name:
+                    continue
+                cand_pid = int(cand_name)
+                if cand_pid in accepted_pids:
+                    continue
+                cand_ticks = _read_proc_starttime(dfd, cand_name)
+                if cand_ticks is None:
+                    continue
+                if leader_ticks is not None and cand_ticks < leader_ticks:
+                    continue
+                try:
+                    proc = psutil.Process(cand_pid)
+                except psutil.Error:
+                    continue
+                if _start_time(proc) >= leader_start:
+                    accepted_pids.add(cand_pid)
+                    waiting.append(proc)
+        return members
+    finally:
+        proc_close(dfd)
+
+
+def _tree(roots: Collection[psutil.Process]) -> Set[psutil.Process]:
+    """The roots, all their descendants, and the process groups that these lead.
+
+    Numbers of ended processes are used again. So a process belongs to its parent or group
+    leader only if it is younger. Without this check, a search can reach programs of the user.
+    """
+    waiting = [root for root in roots if _start_time(root) and not _lost_its_number(root)]
+    if not waiting:
+        return set()
+
+    if (
+        sys.platform == "linux"
+        and _CLK_TCK > 0
+        and psutil.process_iter is _DEFAULT_PROCESS_ITER
+        and psutil.Process.ppid is _DEFAULT_PPID
+        and psutil.Process.create_time is _DEFAULT_CREATE_TIME
+        and _DEFAULT_GETPGID is not None
+        and os.getpgid is _DEFAULT_GETPGID
+    ):
+        procfs_members = _tree_procfs(waiting)
+        if procfs_members is not None:
+            return procfs_members
+
+    return _tree_psutil(roots, waiting)
 
 
 def _lost_its_number(process: psutil.Process) -> bool:
