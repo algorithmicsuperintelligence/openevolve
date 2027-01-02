@@ -89,6 +89,15 @@ class TestCheckJsonFloat(unittest.TestCase):
         except ImportError:
             self.skipTest("Visualizer module not available")
 
+    def test_invalid_integer_too_large_for_float(self):
+        """Test that an integer too large for a float is invalid, like infinity"""
+        try:
+            from visualizer import check_json_float
+            self.assertFalse(check_json_float(10**400))
+            self.assertFalse(check_json_float(-(10**400)))
+        except ImportError:
+            self.skipTest("visualizer dependencies (flask) not available")
+
     def test_invalid_none(self):
         """Test that None is invalid (not a number)"""
         try:
