@@ -1,10 +1,10 @@
 """
 GitHub Copilot CLI interface for LLMs.
 
-Uses the GitHub Copilot CLI (`copilot -p`) as a non-interactive LLM backend,
-enabling OpenEvolve to run with any model offered by a GitHub Copilot
-subscription without requiring direct API keys — authentication is handled by
-the CLI's own login session.
+Uses the GitHub Copilot CLI (`copilot`, with the prompt on stdin) as a
+non-interactive LLM backend, enabling OpenEvolve to run with any model offered
+by a GitHub Copilot subscription without requiring direct API keys —
+authentication is handled by the CLI's own login session.
 
 Usage in config.yaml:
     llm:
@@ -28,7 +28,7 @@ and are therefore ignored by this backend.
 import asyncio
 import logging
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from openevolve.llm.base import LLMInterface
 
@@ -77,7 +77,10 @@ class CopilotCLILLM(LLMInterface):
             m.get("content", "") for m in messages if m.get("role") == "user"
         )
 
-        cmd = self._build_command(system_message, user_content, **kwargs)
+        # The prompt goes through stdin: as one argv string it hits Linux's 128 KiB
+        # per-argument limit (MAX_ARG_STRLEN) once a few programs are in the prompt.
+        prompt = f"{system_message}\n\n{user_content}" if system_message else user_content
+        cmd = self._build_command(**kwargs)
 
         timeout = kwargs.get("timeout", self.timeout)
         retries = kwargs.get("retries", self.retries)
@@ -87,7 +90,7 @@ class CopilotCLILLM(LLMInterface):
         for attempt in range(retries + 1):
             try:
                 return await asyncio.wait_for(
-                    loop.run_in_executor(None, lambda: self._run_cli(cmd, timeout)),
+                    loop.run_in_executor(None, lambda: self._run_cli(cmd, timeout, prompt)),
                     timeout=timeout + 30,
                 )
             except FileNotFoundError:
@@ -112,13 +115,9 @@ class CopilotCLILLM(LLMInterface):
                     logger.error(f"All {retries + 1} attempts failed with error: {e}")
                     raise
 
-    def _build_command(self, system_message: str, user_content: str, **kwargs) -> List[str]:
-        prompt = f"{system_message}\n\n{user_content}" if system_message else user_content
-
+    def _build_command(self, **kwargs) -> List[str]:
         cmd = [
             "copilot",
-            "-p",
-            prompt,
             "--model",
             self.model,
             "--silent",
@@ -146,10 +145,11 @@ class CopilotCLILLM(LLMInterface):
 
         return cmd
 
-    def _run_cli(self, cmd: List[str], timeout: int) -> str:
+    def _run_cli(self, cmd: List[str], timeout: int, prompt: Optional[str] = None) -> str:
         try:
             result = subprocess.run(
                 cmd,
+                input=prompt,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

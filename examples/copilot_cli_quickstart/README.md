@@ -33,7 +33,7 @@ python openevolve-run.py \
 
 ## How It Works
 
-The `config.yaml` sets `provider: "copilot_cli"` which routes all LLM calls through the `copilot -p` subprocess instead of the OpenAI-compatible API. The CLI handles authentication, model selection, and billing.
+The `config.yaml` sets `provider: "copilot_cli"` which routes all LLM calls through the `copilot` subprocess instead of the OpenAI-compatible API. The CLI handles authentication, model selection, and billing.
 
 Because the CLI has no `--system-prompt` flag, the system message is prepended to the prompt. Each call runs with `--silent --no-color --no-ask-user --no-custom-instructions --disable-builtin-mcps` so that only the model response reaches stdout and prompts stay reproducible across machines.
 
