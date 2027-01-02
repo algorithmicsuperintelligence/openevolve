@@ -11,16 +11,18 @@ import logging
 import math
 import time
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
 from openevolve.utils.trace_export_utils import (
     append_trace_jsonl,
+    append_traces_jsonl,
     export_traces,
     export_traces_json,
+    export_traces_jsonl,
     load_traces,
 )
 
@@ -40,15 +42,18 @@ def _json_safe_artifacts(value: Any) -> Any:
     type hint. Those are not JSON serializable either, and log_trace() swallows
     the resulting TypeError, silently stopping tracing for the rest of the run.
     """
+    t = type(value)
+    if t is str or t is int or t is float or t is bool or value is None:
+        return value
     if isinstance(value, np.generic):
         return _json_safe_artifacts(value.item())
     if isinstance(value, np.ndarray):
         return _json_safe_artifacts(value.tolist())
-    if isinstance(value, bytes):
+    if t is bytes or isinstance(value, bytes):
         return {"__bytes__": base64.b64encode(value).decode("ascii")}
-    if isinstance(value, dict):
+    if t is dict or isinstance(value, dict):
         return {key: _json_safe_artifacts(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
+    if t is list or t is tuple or isinstance(value, (list, tuple)):
         return [_json_safe_artifacts(item) for item in value]
     return value
 
@@ -78,15 +83,19 @@ class EvolutionTrace:
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert trace to dictionary format, JSON-safe for binary artifacts."""
-        trace = {k: v for k, v in asdict(self).items() if v is not None}
-        if trace.get("artifacts") is not None:
+        values = self.__dict__
+        if type(self) is EvolutionTrace:
+            trace = {
+                name: val for name in _TRACE_FIELD_NAMES if (val := values.get(name)) is not None
+            }
+        else:
+            trace = {f.name: val for f in fields(self) if (val := values.get(f.name)) is not None}
+        if "artifacts" in trace:
             trace["artifacts"] = _json_safe_artifacts(trace["artifacts"])
         return trace
 
     def calculate_improvement(self) -> Dict[str, float]:
         """Calculate improvement deltas between parent and child metrics"""
-        import math
-
         improvement = {}
         for key in self.child_metrics:
             if key in self.parent_metrics:
@@ -105,6 +114,9 @@ class EvolutionTrace:
                     if math.isfinite(delta):
                         improvement[key] = delta
         return improvement
+
+
+_TRACE_FIELD_NAMES: Tuple[str, ...] = tuple(f.name for f in fields(EvolutionTrace))
 
 
 class EvolutionTracer:
@@ -164,9 +176,10 @@ class EvolutionTracer:
         else:
             self.output_path = Path(f"evolution_trace.{format}")
 
-        # Add compression extension if needed
+        # Add compression extension if needed (avoid doubling an existing .gz suffix)
         if self.compress and format == "jsonl":
-            self.output_path = self.output_path.with_suffix(".jsonl.gz")
+            if self.output_path.suffix != ".gz":
+                self.output_path = self.output_path.with_suffix(".jsonl.gz")
 
         # Create parent directory if needed
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -347,9 +360,9 @@ class EvolutionTracer:
 
         try:
             if self.format == "jsonl":
-                # Append each trace to the JSONL file
-                for trace in self.buffer:
-                    append_trace_jsonl(trace, self.output_path, compress=self.compress)
+                # Append the entire buffered batch in one file open and gzip stream
+                append_traces_jsonl(self.buffer, self.output_path, compress=self.compress)
+                self.buffer.clear()
             elif self.format == "json":
                 # For JSON, we'll write everything at close
                 pass  # Traces already added to json_traces
@@ -357,10 +370,6 @@ class EvolutionTracer:
                 # For HDF5, we need to write everything at once
                 # So we'll keep accumulating until close
                 pass
-
-            # Clear buffer after writing (except for formats that need full data)
-            if self.format == "jsonl":
-                self.buffer.clear()
 
         except Exception as e:
             logger.error(f"Error flushing traces to file: {e}")
@@ -596,107 +605,147 @@ def extract_full_lineage_traces(
 
     logger.info(f"Loaded {len(programs)} programs from checkpoint")
 
-    # Build lineage traces for each program
-    traces = []
+    # Build lineage traces for each program in O(N) amortized time.
+    # Only acyclic ancestor chains are memoized so cyclic parent_id links
+    # terminate cleanly instead of looping infinitely, and each unique
+    # (parent_id, child_id) improvement step is constructed once.
+    ancestor_ids: Dict[str, List[str]] = {}
+    step_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    traces: List[Dict[str, Any]] = []
 
     for program_id, program in programs.items():
-        # Build lineage chain by tracing back through parents
-        lineage = []
-        current = program
+        if program_id in ancestor_ids:
+            lineage_ids = ancestor_ids[program_id]
+        else:
+            trail: List[str] = []
+            trail_index: Dict[str, int] = {}
+            cur_id = program_id
+            hit_cycle = False
+            prefix: Optional[List[str]] = None
 
-        while current:
-            lineage.append(current)
-            parent_id = current.get("parent_id")
-            current = programs.get(parent_id) if parent_id else None
+            while True:
+                trail.append(cur_id)
+                trail_index[cur_id] = len(trail) - 1
+                parent_id = programs[cur_id].get("parent_id")
+                if not parent_id or parent_id not in programs:
+                    break
+                if parent_id in ancestor_ids:
+                    prefix = ancestor_ids[parent_id]
+                    break
+                if parent_id in trail_index:
+                    hit_cycle = True
+                    break
+                cur_id = parent_id
 
-        # Reverse to get chronological order (oldest to newest)
-        lineage.reverse()
+            rev_trail = trail[::-1]
+            if prefix is not None:
+                lineage_ids = prefix + rev_trail
+            else:
+                lineage_ids = rev_trail
 
-        # Extract improvement steps with actions
-        improvements = []
-        for i in range(len(lineage) - 1):
-            parent = lineage[i]
-            child = lineage[i + 1]
-
-            # Extract the action (prompt and response) from child's data
-            # A checkpoint stores None for a program without prompts, such as a migrated copy
-            prompts = child.get("prompts") or {}
-            action = None
-
-            # Get the prompt used (could be diff_user, full_rewrite_user, or other templates)
-            for template_key, prompt_data in prompts.items():
-                action = {
-                    "template": template_key,
-                    "system_prompt": prompt_data.get("system", ""),
-                    "user_prompt": prompt_data.get("user", ""),
-                    "llm_response": (
-                        prompt_data.get("responses", [""])[0]
-                        if prompt_data.get("responses")
-                        else ""
-                    ),
-                }
-                break  # Take the first prompt found
-
-            # Calculate improvements for each metric
-            improvement_deltas = {}
-            if child.get("metrics") and parent.get("metrics"):
-                for metric in child["metrics"].keys():
-                    if metric in parent["metrics"]:
-                        parent_val = parent["metrics"][metric]
-                        child_val = child["metrics"][metric]
-                        if (
-                            isinstance(parent_val, (int, float))
-                            and isinstance(child_val, (int, float))
-                            and not isinstance(parent_val, bool)
-                            and not isinstance(child_val, bool)
-                        ):
-                            try:
-                                delta = float(child_val) - float(parent_val)
-                            except (ValueError, TypeError, OverflowError):
-                                continue
-                            if math.isfinite(delta):
-                                improvement_deltas[metric] = delta
-
-            improvement = {
-                "step": i,
-                "parent_id": parent["id"],
-                "child_id": child["id"],
-                "parent_metrics": parent.get("metrics", {}),
-                "child_metrics": child.get("metrics", {}),
-                "improvement": improvement_deltas,
-                "generation": child.get("generation", 0),
-                "iteration_found": child.get("iteration_found", 0),
-                "changes_description": (
-                    child.get("changes_description")
-                    or (child.get("metadata", {}) or {}).get("changes_description")
-                    or (child.get("metadata", {}) or {}).get("changes")
-                    or ""
-                ),
-                "island_id": child.get("metadata", {}).get("island"),
-                "action": action,  # The prompt/response that led to this improvement
-            }
-            improvements.append(improvement)
+            if not hit_cycle:
+                trail_len = len(trail)
+                for idx, node_id in enumerate(trail):
+                    # In chronological order (oldest -> youngest), node_id sits at
+                    # rev_trail[: trail_len - idx] after any shared prefix.
+                    suffix = rev_trail[: trail_len - idx]
+                    ancestor_ids[node_id] = prefix + suffix if prefix is not None else suffix
 
         # Only add traces that have improvement steps
-        if improvements:
-            trace = {
-                "final_program_id": program_id,
-                "final_metrics": program.get("metrics", {}),
-                "final_changes_description": (
-                    program.get("changes_description")
-                    or (program.get("metadata", {}) or {}).get("changes_description")
-                    or (program.get("metadata", {}) or {}).get("changes")
-                    or ""
-                ),
-                "generation_depth": len(lineage),
-                "total_iterations": program.get("iteration_found", 0),
-                "improvement_steps": improvements,
-                "metadata": {
-                    "language": program.get("language", ""),
-                    "timestamp": program.get("timestamp", 0),
-                },
-            }
-            traces.append(trace)
+        if len(lineage_ids) < 2:
+            continue
+
+        # Extract improvement steps with actions (reusing computed step dicts per edge)
+        improvements: List[Dict[str, Any]] = []
+        for i in range(len(lineage_ids) - 1):
+            parent_id = lineage_ids[i]
+            child_id = lineage_ids[i + 1]
+            cache_key = (parent_id, child_id)
+            improvement = step_cache.get(cache_key)
+            if improvement is None or (hit_cycle and improvement["step"] != i):
+                parent = programs[parent_id]
+                child = programs[child_id]
+
+                # Extract the action (prompt and response) from child's data
+                # A checkpoint stores None for a program without prompts, such as a migrated copy
+                prompts = child.get("prompts") or {}
+                action = None
+
+                # Get the prompt used (could be diff_user, full_rewrite_user, or other templates)
+                for template_key, prompt_data in prompts.items():
+                    action = {
+                        "template": template_key,
+                        "system_prompt": prompt_data.get("system", ""),
+                        "user_prompt": prompt_data.get("user", ""),
+                        "llm_response": (
+                            prompt_data.get("responses", [""])[0]
+                            if prompt_data.get("responses")
+                            else ""
+                        ),
+                    }
+                    break  # Take the first prompt found
+
+                # Calculate improvements for each metric
+                improvement_deltas = {}
+                child_metrics = child.get("metrics")
+                parent_metrics = parent.get("metrics")
+                if child_metrics and parent_metrics:
+                    for metric, child_val in child_metrics.items():
+                        if metric in parent_metrics:
+                            parent_val = parent_metrics[metric]
+                            if (
+                                isinstance(parent_val, (int, float))
+                                and isinstance(child_val, (int, float))
+                                and not isinstance(parent_val, bool)
+                                and not isinstance(child_val, bool)
+                            ):
+                                try:
+                                    delta = float(child_val) - float(parent_val)
+                                except (ValueError, TypeError, OverflowError):
+                                    continue
+                                if math.isfinite(delta):
+                                    improvement_deltas[metric] = delta
+
+                improvement = {
+                    "step": i,
+                    "parent_id": parent["id"],
+                    "child_id": child["id"],
+                    "parent_metrics": parent.get("metrics", {}),
+                    "child_metrics": child.get("metrics", {}),
+                    "improvement": improvement_deltas,
+                    "generation": child.get("generation", 0),
+                    "iteration_found": child.get("iteration_found", 0),
+                    "changes_description": (
+                        child.get("changes_description")
+                        or (child.get("metadata", {}) or {}).get("changes_description")
+                        or (child.get("metadata", {}) or {}).get("changes")
+                        or ""
+                    ),
+                    "island_id": child.get("metadata", {}).get("island"),
+                    "action": action,  # The prompt/response that led to this improvement
+                }
+                if not hit_cycle:
+                    step_cache[cache_key] = improvement
+            improvements.append(improvement)
+
+        trace = {
+            "final_program_id": program_id,
+            "final_metrics": program.get("metrics", {}),
+            "final_changes_description": (
+                program.get("changes_description")
+                or (program.get("metadata", {}) or {}).get("changes_description")
+                or (program.get("metadata", {}) or {}).get("changes")
+                or ""
+            ),
+            "generation_depth": len(lineage_ids),
+            "total_iterations": program.get("iteration_found", 0),
+            "improvement_steps": improvements,
+            "metadata": {
+                "language": program.get("language", ""),
+                "timestamp": program.get("timestamp", 0),
+            },
+        }
+        traces.append(trace)
 
     # Sort traces by generation depth (most evolved first)
     traces.sort(key=lambda x: x["generation_depth"], reverse=True)
@@ -714,13 +763,7 @@ def extract_full_lineage_traces(
             }
             export_traces_json(traces, output_path, metadata=metadata)
         elif format == "jsonl":
-            # For JSONL, write each trace as a separate line
-            output_path = Path(output_path)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(output_path, "w") as f:
-                for trace in traces:
-                    json.dump(trace, f)
-                    f.write("\n")
+            export_traces_jsonl(traces, output_path)
         else:
             raise ValueError(f"Unsupported format: {format}. Use 'json' or 'jsonl'")
 
