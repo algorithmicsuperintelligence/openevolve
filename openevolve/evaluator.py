@@ -58,27 +58,16 @@ def _builtin_evaluation_template() -> str:
     return TemplateManager().get_template("evaluation")
 
 
-def _string_run_end(tokens: List[tokenize.TokenInfo], index: int) -> Optional[int]:
-    """Index of the last token in the run of string literals starting at index, if any."""
-    last = None
-    depth = 0
-    while index < len(tokens):
-        token_type = tokens[index].type
-        if depth:
-            if token_type in _STRING_STARTS:
-                depth += 1
-            elif token_type in _STRING_ENDS:
-                depth -= 1
-                if not depth:
-                    last = index
-        elif token_type == tokenize.STRING:
-            last = index
-        elif token_type in _STRING_STARTS:
-            depth = 1
-        else:
-            break
-        index += 1
-    return last
+_TOKEN_COMMENT = tokenize.COMMENT
+_TOKEN_STRING = tokenize.STRING
+_TOKEN_NEWLINE = tokenize.NEWLINE
+_TOKEN_OP = tokenize.OP
+_TOKEN_ENDMARKER = tokenize.ENDMARKER
+_TOKEN_NL = tokenize.NL
+_TOKEN_INDENT = tokenize.INDENT
+_TOKEN_DEDENT = tokenize.DEDENT
+_DOCSTRING_FOLLOWERS = frozenset((_TOKEN_NEWLINE, _TOKEN_ENDMARKER, _TOKEN_COMMENT))
+_NON_STATEMENT_TOKENS = frozenset((_TOKEN_NL, _TOKEN_COMMENT, _TOKEN_INDENT, _TOKEN_DEDENT))
 
 
 def strip_python_comments(code: str) -> str:
@@ -88,41 +77,99 @@ def strip_python_comments(code: str) -> str:
     surrounding block stays valid; string literals used in expressions are kept.
     Raises tokenize.TokenError or SyntaxError if the code cannot be tokenized.
     """
-    lines = io.StringIO(code).readlines()
-    tokens = list(tokenize.generate_tokens(iter(lines).__next__))
-    line_starts = [0]
-    for line in lines:
-        line_starts.append(line_starts[-1] + len(line))
+    tokens = tokenize.generate_tokens(io.StringIO(code).readline)
+    out: List[str] = []
+    append = out.append
+    find_nl = code.find
+    tok_iter = iter(tokens)
 
-    def offset(position: Tuple[int, int]) -> int:
-        return line_starts[position[0] - 1] + position[1]
-
-    edits = []
+    cur_row = 1
+    row_start = 0
+    last_offset = 0
     statement_start = True
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token.type == tokenize.COMMENT:
-            start = offset(token.start)
-            while start > 0 and code[start - 1] in " \t":
-                start -= 1
-            edits.append((start, offset(token.end), ""))
-        elif statement_start:
-            last = _string_run_end(tokens, index)
-            following = tokens[last + 1] if last is not None and last + 1 < len(tokens) else None
-            if following is not None and (
-                following.type in (tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.COMMENT)
-                or following.string == ";"
-            ):
-                edits.append((offset(token.start), offset(tokens[last].end), '""'))
-                index = last
-        if token.type not in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
-            statement_start = tokens[index].type == tokenize.NEWLINE or tokens[index].string == ";"
-        index += 1
+    str_starts = _STRING_STARTS
+    str_ends = _STRING_ENDS
 
-    for start, end, replacement in reversed(edits):
-        code = code[:start] + replacement + code[end:]
-    return code
+    def advance_offset(pos: Tuple[int, int]) -> int:
+        nonlocal cur_row, row_start
+        row, col = pos
+        while cur_row < row:
+            nl = find_nl("\n", row_start)
+            if nl == -1:
+                break
+            row_start = nl + 1
+            cur_row += 1
+        return row_start + col
+
+    for token in tok_iter:
+        ttype = token.type
+        if not statement_start:
+            if ttype == _TOKEN_NEWLINE or (ttype == _TOKEN_OP and token.string == ";"):
+                statement_start = True
+            elif ttype == _TOKEN_COMMENT:
+                start = advance_offset(token.start)
+                while start > last_offset and code[start - 1] in " \t":
+                    start -= 1
+                append(code[last_offset:start])
+                last_offset = advance_offset(token.end)
+            continue
+
+        if ttype == _TOKEN_COMMENT:
+            start = advance_offset(token.start)
+            while start > last_offset and code[start - 1] in " \t":
+                start -= 1
+            append(code[last_offset:start])
+            last_offset = advance_offset(token.end)
+        elif ttype == _TOKEN_STRING or ttype in str_starts:
+            run_start = advance_offset(token.start)
+            run_end = advance_offset(token.end)
+            depth = 1 if ttype in str_starts else 0
+            nxt = None
+            for nxt in tok_iter:
+                ntype = nxt.type
+                if depth:
+                    if ntype in str_starts:
+                        depth += 1
+                    elif ntype in str_ends:
+                        depth -= 1
+                        if not depth:
+                            run_end = advance_offset(nxt.end)
+                elif ntype == _TOKEN_STRING:
+                    run_end = advance_offset(nxt.end)
+                elif ntype in str_starts:
+                    depth = 1
+                else:
+                    break
+            else:
+                nxt = None
+
+            if nxt is not None and (nxt.type in _DOCSTRING_FOLLOWERS or nxt.string == ";"):
+                append(code[last_offset:run_start])
+                append('""')
+                last_offset = run_end
+            if nxt is None:
+                break
+
+            ntype = nxt.type
+            if ntype == _TOKEN_COMMENT:
+                start = advance_offset(nxt.start)
+                while start > last_offset and code[start - 1] in " \t":
+                    start -= 1
+                append(code[last_offset:start])
+                last_offset = advance_offset(nxt.end)
+            elif ntype == _TOKEN_NEWLINE or (ntype == _TOKEN_OP and nxt.string == ";"):
+                statement_start = True
+            elif ntype not in _NON_STATEMENT_TOKENS:
+                statement_start = False
+        elif ttype == _TOKEN_NEWLINE or (ttype == _TOKEN_OP and token.string == ";"):
+            statement_start = True
+        elif ttype not in _NON_STATEMENT_TOKENS:
+            statement_start = False
+
+    if last_offset == 0:
+        return code
+    append(code[last_offset:])
+    return "".join(out)
 
 
 def _native_metric_value(value: Any) -> Any:
