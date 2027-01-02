@@ -17,12 +17,27 @@ epsilon is likewise kept exact: when it cannot be represented exactly in float64
 threshold comparison uses rational arithmetic instead of a rounded float.
 """
 
+import collections
 import math
+import operator
 import random
 from fractions import Fraction
-from typing import Any, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
 
 from openevolve.config import LexicaseSelectionConfig
+
+_isfinite = math.isfinite
+_is_float = float.is_integer
+_NAN = math.nan
+_deque = collections.deque
+_methodcaller = operator.methodcaller
+_itemgetter = operator.itemgetter
+
+# Minimum survivor count for switching a pure-float case to the C-level
+# NumPy partition + vectorized threshold path.
+_NUMPY_FLOAT_THRESHOLD = 128
 
 
 def _case_error(value: Any, direction: str) -> Optional[Union[int, float]]:
@@ -53,6 +68,89 @@ def _median(values: Sequence[Any]) -> Any:
         return ordered[mid]
     lo, hi = ordered[mid - 1], ordered[mid]
     return lo / 2 + hi / 2
+
+
+def _partition_kth(vals: List[Any], k: int) -> Any:
+    """Return the k-th smallest element of ``vals`` (0-indexed), mutating ``vals`` in place.
+
+    Uses iterative 3-way Dutch National Flag partitioning with median-of-3
+    pivots and an introsort depth guard. 3-way partitioning keeps populations
+    with heavy score ties O(n) (often a single pass), while the depth guard
+    bounds worst-case time at O(n log n) on adversarial inputs.
+    """
+    n = len(vals)
+    if n <= 1:
+        return vals[0]
+    lo = 0
+    hi = n - 1
+    max_depth = 2 * n.bit_length()
+    depth = 0
+    while lo < hi:
+        if depth >= max_depth:
+            vals[lo : hi + 1] = sorted(vals[lo : hi + 1])
+            return vals[k]
+        depth += 1
+        mid = (lo + hi) >> 1
+        a, b, c = vals[lo], vals[mid], vals[hi]
+        if a <= b:
+            if b <= c:
+                pivot = b
+            elif a <= c:
+                pivot = c
+            else:
+                pivot = a
+        else:
+            if a <= c:
+                pivot = a
+            elif b <= c:
+                pivot = c
+            else:
+                pivot = b
+
+        lt = lo
+        i = lo
+        gt = hi
+        while i <= gt:
+            v = vals[i]
+            if v < pivot:
+                vals[i] = vals[lt]
+                vals[lt] = v
+                lt += 1
+                i += 1
+            elif v > pivot:
+                vals[i] = vals[gt]
+                vals[gt] = v
+                gt -= 1
+            else:
+                i += 1
+        if k < lt:
+            hi = lt - 1
+        elif k > gt:
+            lo = gt + 1
+        else:
+            return vals[k]
+    return vals[lo]
+
+
+def _median_exact_linear(values: List[Any]) -> Any:
+    """Exact median matching ``_median`` semantics in O(n) expected time."""
+    n = len(values)
+    mid = n >> 1
+    if n & 1:
+        return _partition_kth(values, mid)
+    hi = _partition_kth(values, mid)
+    lo = max(values[:mid])
+    return lo / 2 + hi / 2
+
+
+def _is_fixed_exact_int(epsilon: Any) -> bool:
+    """True when a fixed integer epsilon cannot be represented exactly in float64."""
+    if not isinstance(epsilon, int) or isinstance(epsilon, bool):
+        return False
+    try:
+        return float(epsilon) != epsilon
+    except OverflowError:
+        return True
 
 
 class EpsilonLexicaseSelector:
@@ -89,43 +187,168 @@ class EpsilonLexicaseSelector:
         case_order = list(self.cases)
         self.rng.shuffle(case_order)
 
-        survivors = candidates
+        mode_mad = self.epsilon_mode == "mad"
+        fixed_eps = self.epsilon
+        fixed_exact_int = not mode_mad and _is_fixed_exact_int(fixed_eps)
+        fixed_frac = Fraction(fixed_eps) if fixed_exact_int else None
+        isfinite = _isfinite
+        is_float = _is_float
+
+        surv_pids = candidates
+        surv_metrics = [candidate_metrics[pid] for pid in candidates]
+
         for metric, direction in case_order:
-            errors = {
-                pid: _case_error(candidate_metrics[pid].get(metric), direction) for pid in survivors
-            }
-            finite = [e for e in errors.values() if e is not None]
-            if not finite:
+            n_surv = len(surv_pids)
+            is_min = direction == "min"
+
+            # C-level float64 path for large pure-float cases: extract values with
+            # map() and verify every element is a float via unbound float.is_integer
+            # (which raises TypeError on bool, int, None, str, and non-float subclasses
+            # without boxing), then run C-level np.partition and SIMD threshold masking.
+            if n_surv >= _NUMPY_FLOAT_THRESHOLD and not fixed_exact_int:
+                raw: Optional[List[Any]] = None
+                try:
+                    raw = list(map(_itemgetter(metric), surv_metrics))
+                    _deque(map(is_float, raw), maxlen=0)
+                except KeyError:
+                    try:
+                        raw = list(map(_methodcaller("get", metric, _NAN), surv_metrics))
+                        _deque(map(is_float, raw), maxlen=0)
+                    except TypeError:
+                        raw = None
+                except TypeError:
+                    raw = None
+
+                if raw is not None:
+                    arr = np.fromiter(raw, dtype=np.float64, count=n_surv)
+                    del raw
+                    finite_mask = np.isfinite(arr)
+                    all_finite = bool(finite_mask.all())
+                    finite_idx: Optional[np.ndarray] = None
+                    if not all_finite:
+                        finite_idx = np.flatnonzero(finite_mask)
+                        if len(finite_idx) == 0:
+                            # No survivor has a usable value: the case cannot discriminate.
+                            continue
+                        arr = arr[finite_idx]
+                    count = len(arr)
+                    if not is_min:
+                        np.negative(arr, out=arr)
+
+                    if mode_mad:
+                        mid = count >> 1
+                        part = arr.copy()
+                        part.partition(mid)
+                        if count & 1:
+                            center = float(part[mid])
+                        else:
+                            center = float(part[:mid].max()) / 2.0 + float(part[mid]) / 2.0
+                        with np.errstate(over="ignore"):
+                            devs = np.abs(arr - center)
+                            devs.partition(mid)
+                            if count & 1:
+                                epsilon = float(devs[mid])
+                            else:
+                                epsilon = float(devs[:mid].max()) / 2.0 + float(devs[mid]) / 2.0
+                            best = float(np.min(arr))
+                            threshold = best + epsilon
+                            keep_local = np.flatnonzero(arr <= threshold)
+                    else:
+                        with np.errstate(over="ignore"):
+                            best = float(np.min(arr))
+                            threshold = best + fixed_eps
+                            keep_local = np.flatnonzero(arr <= threshold)
+
+                    nk = len(keep_local)
+                    if nk == 1:
+                        k0 = int(keep_local[0])
+                        idx_in_surv = k0 if finite_idx is None else int(finite_idx[k0])
+                        return surv_pids[idx_in_surv]
+                    if finite_idx is None:
+                        if nk < n_surv:
+                            keep_list: List[int] = [int(k) for k in keep_local.tolist()]
+                            surv_pids = [surv_pids[k] for k in keep_list]
+                            surv_metrics = [surv_metrics[k] for k in keep_list]
+                    else:
+                        selected: List[int] = [int(k) for k in finite_idx[keep_local].tolist()]
+                        surv_pids = [surv_pids[k] for k in selected]
+                        surv_metrics = [surv_metrics[k] for k in selected]
+                    if len(surv_pids) == 1:
+                        return surv_pids[0]
+                    continue
+
+            # Fused single-pass scan for mixed, integer, or small-population cases.
+            vals: List[Any] = []
+            valid_pos: List[int] = []
+            append_v = vals.append
+            append_p = valid_pos.append
+            best_val: Any = None
+            has_int = False
+
+            for idx, m in enumerate(surv_metrics):
+                v = m.get(metric)
+                if v is None:
+                    continue
+                t = type(v)
+                if t is float:
+                    if not isfinite(v):
+                        continue
+                    err: Any = v if is_min else -v
+                elif t is int:
+                    has_int = True
+                    err = v if is_min else -v
+                else:
+                    err = _case_error(v, direction)
+                    if err is None:
+                        continue
+                    if isinstance(err, int):
+                        has_int = True
+                append_v(err)
+                append_p(idx)
+                if best_val is None or err < best_val:
+                    best_val = err
+
+            if not vals:
                 # No survivor has a usable value: the case cannot discriminate.
                 continue
-            use_exact = any(isinstance(e, int) for e in finite) or (
-                self.epsilon_mode == "fixed"
-                and isinstance(self.epsilon, int)
-                and float(self.epsilon) != self.epsilon
-            )
+
+            sel: List[int]
+            use_exact = has_int or fixed_exact_int
             if use_exact:
                 # Exact rational arithmetic: integers (however large) compare
                 # without float64 rounding or overflow. Fraction(float) is the
                 # exact binary value, so mixed int/float cases stay exact too.
                 # An integer epsilon that float64 cannot represent exactly also
                 # forces this path so the threshold is not silently rounded.
-                finite = [Fraction(e) for e in finite]
-            best = min(finite)
-            if self.epsilon_mode == "mad":
-                center = _median(finite)
-                epsilon = _median([abs(e - center) for e in finite])
+                fvals = [Fraction(e) for e in vals]
+                best_frac = Fraction(best_val)
+                if mode_mad:
+                    center_exact = _median_exact_linear(fvals.copy())
+                    devs_exact = [abs(e - center_exact) for e in fvals]
+                    epsilon_exact = _median_exact_linear(devs_exact)
+                    threshold_exact = best_frac + epsilon_exact
+                else:
+                    eps_exact = fixed_frac if fixed_frac is not None else Fraction(fixed_eps)
+                    threshold_exact = best_frac + eps_exact
+                sel = [p for p, e in zip(valid_pos, fvals) if e <= threshold_exact]
             else:
-                epsilon = Fraction(self.epsilon) if use_exact else self.epsilon
-            threshold = best + epsilon
-            survivors = [
-                pid for pid in survivors if errors[pid] is not None and errors[pid] <= threshold
-            ]
-            if len(survivors) == 1:
-                return survivors[0]
+                if mode_mad:
+                    center_f = _median_exact_linear(vals.copy())
+                    devs_f = [abs(e - center_f) for e in vals]
+                    epsilon_f = _median_exact_linear(devs_f)
+                    threshold_f = best_val + epsilon_f
+                else:
+                    threshold_f = best_val + fixed_eps
+                sel = [p for p, e in zip(valid_pos, vals) if e <= threshold_f]
 
-        return self.rng.choice(survivors)
+            if len(sel) == 1:
+                return surv_pids[sel[0]]
+            surv_pids = [surv_pids[p] for p in sel]
+            surv_metrics = [surv_metrics[p] for p in sel]
 
-    def get_state(self):
+        return str(self.rng.choice(surv_pids))
+
+    def get_state(self) -> Tuple[Any, ...]:
         return self.rng.getstate()
 
     def set_state(self, state: Sequence[Any]) -> None:
