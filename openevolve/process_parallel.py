@@ -3,6 +3,7 @@ Process-based parallel controller for true parallelism
 """
 
 import asyncio
+import heapq
 import logging
 import math
 import multiprocessing as mp
@@ -16,9 +17,10 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
 from numbers import Integral
+from operator import itemgetter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from openevolve.config import AdaptiveEnsembleConfig, Config, validate_result_timeout
 from openevolve.database import Program, ProgramDatabase
@@ -482,6 +484,16 @@ def _run_iteration_worker(
     return result
 
 
+def _program_rank_key_from_metrics(
+    metrics: Dict[str, Any], feature_dims: Sequence[str]
+) -> Tuple[int, float]:
+    """Rank key matching the worker prompt ordering: valid finite evaluations first."""
+    score = get_fitness_score(metrics, feature_dims)
+    if not metrics or is_failed_evaluation(metrics) or not math.isfinite(score):
+        return (0, score)
+    return (1, score)
+
+
 def _run_iteration(
     iteration: int,
     db_snapshot: Dict[str, Any],
@@ -498,50 +510,77 @@ def _run_iteration(
         _lazy_init_worker_components()
         _worker_llm_ensemble.reseed(iteration)
 
-        # Reconstruct programs from snapshot
-        programs = {pid: Program(**prog_dict) for pid, prog_dict in db_snapshot["programs"].items()}
+        # Lazily reconstruct only the programs actually needed by this iteration
+        # (parent, inspirations, and prompt context programs) instead of instantiating
+        # every program in the snapshot.
+        raw_programs = db_snapshot["programs"]
+        reconstructed: Dict[str, Program] = {}
 
-        parent = programs[parent_id]
-        inspirations = [programs[pid] for pid in inspiration_ids if pid in programs]
+        def _get_program(pid: str) -> Optional[Program]:
+            prog = reconstructed.get(pid)
+            if prog is not None:
+                return prog
+            prog_dict = raw_programs.get(pid)
+            if prog_dict is None:
+                return None
+            prog = Program(**prog_dict)
+            reconstructed[pid] = prog
+            return prog
+
+        parent = _get_program(parent_id)
+        if parent is None:
+            raise KeyError(parent_id)
+        inspirations = [prog for pid in inspiration_ids if (prog := _get_program(pid)) is not None]
 
         # Get parent artifacts if available
         parent_artifacts = db_snapshot["artifacts"].get(parent_id)
 
         # Get island-specific programs for context
         parent_island = parent.metadata.get("island", db_snapshot["current_island"])
-        island_programs = [
-            programs[pid] for pid in db_snapshot["islands"][parent_island] if pid in programs
-        ]
 
-        # Sort island programs by fitness score to determine top performers for prompt context.
+        # Use config values for limits instead of hardcoding
+        # Programs for LLM display (includes both top and diverse for inspiration)
+        display_limit = (
+            _worker_config.prompt.num_top_programs + _worker_config.prompt.num_diverse_programs
+        )
+        previous_count = _worker_config.prompt.num_previous_attempts
+        if previous_count is None:
+            previous_count = _worker_config.prompt.num_top_programs
+        prompt_limit = max(display_limit, previous_count)
+
+        # Rank island programs by fitness score to determine top performers for prompt context.
         # Use get_fitness_score() rather than raw combined_score or safe_numeric_average():
         # 1. NaN combined_scores map to -inf so invalid programs rank at the bottom (preventing
         #    Timsort comparison failures and incorrect promotion to LLM prompt context).
         # 2. When combined_score is absent, feature_dimensions (e.g., complexity or diversity)
         #    are excluded so high-complexity solutions do not crowd out genuinely high-performing solutions.
         # 3. Boolean flags (which subclass int in Python) are excluded from scoring.
-        feature_dims = db_snapshot.get("feature_dimensions", [])
-
-        def _worker_rank_key(prog: Program) -> Tuple[int, float]:
-            score = get_fitness_score(prog.metrics, feature_dims)
-            if not prog.metrics or is_failed_evaluation(prog.metrics) or not math.isfinite(score):
-                return (0, score)
-            return (1, score)
-
-        island_programs.sort(
-            key=_worker_rank_key,
-            reverse=True,
+        pre_ranked_ids = (
+            db_snapshot.get("island_top_program_ids")
+            if db_snapshot.get("island_top_island_id") == parent_island
+            else None
         )
+        if pre_ranked_ids is not None:
+            top_context_programs = [
+                prog
+                for pid in pre_ranked_ids[:prompt_limit]
+                if (prog := _get_program(pid)) is not None
+            ]
+        else:
+            feature_dims = db_snapshot.get("feature_dimensions", [])
+            island_programs = [
+                prog
+                for pid in db_snapshot["islands"][parent_island]
+                if (prog := _get_program(pid)) is not None
+            ]
+            island_programs.sort(
+                key=lambda prog: _program_rank_key_from_metrics(prog.metrics, feature_dims),
+                reverse=True,
+            )
+            top_context_programs = island_programs[:prompt_limit]
 
-        # Use config values for limits instead of hardcoding
-        # Programs for LLM display (includes both top and diverse for inspiration)
-        programs_for_prompt = island_programs[
-            : _worker_config.prompt.num_top_programs + _worker_config.prompt.num_diverse_programs
-        ]
-        previous_count = _worker_config.prompt.num_previous_attempts
-        if previous_count is None:
-            previous_count = _worker_config.prompt.num_top_programs
-        previous_programs = island_programs[:previous_count]
+        programs_for_prompt = top_context_programs[:display_limit]
+        previous_programs = top_context_programs[:previous_count]
 
         # Build prompt
         if _worker_config.prompt.programs_as_changes_description:
@@ -1122,20 +1161,118 @@ class ProcessParallelController:
         logger.info("Graceful shutdown requested...")
         self.shutdown_event.set()
 
-    def _create_database_snapshot(self, parent_id: Optional[str] = None) -> Dict[str, Any]:
-        """Create a serializable snapshot of the database state
+    def _create_database_snapshot(
+        self,
+        parent_id: Optional[str] = None,
+        *,
+        inspiration_ids: Optional[Sequence[str]] = None,
+        target_island: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Create a serializable snapshot of the database state.
+
+        When ``inspiration_ids`` and ``target_island`` are supplied (the worker
+        submission path), builds a minimal scoped snapshot containing only the
+        programs the worker actually reads: the parent, the sampled inspirations,
+        and the top prompt-context programs from the parent's island (plus the
+        pre-check island's programs only when pre-evaluation novelty checking is
+        enabled). This reduces per-iteration serialization and IPC from O(N) to
+        O(I log K + K) where K is the prompt display limit.
+
+        When called without ``inspiration_ids`` and ``target_island`` (legacy or
+        diagnostic callers), preserves the full snapshot including up to
+        ``max_snapshot_artifacts`` artifacts with ``parent_id`` first.
 
         Args:
             parent_id: The parent the worker will mutate. Its artifacts are always
                 included (within max_snapshot_artifacts), because the worker puts them
                 in the prompt.
+            inspiration_ids: Sampled inspiration program IDs for this iteration.
+            target_island: Island receiving the child candidate.
         """
-        # Only include necessary data for workers
+        feature_dims = self.database.config.feature_dimensions
+        max_artifacts = self.database.config.max_snapshot_artifacts
+        programs_map = self.database.programs
+
+        if inspiration_ids is not None and target_island is not None:
+            parent = programs_map.get(parent_id) if parent_id is not None else None
+            parent_island = (
+                parent.metadata.get("island", self.database.current_island)
+                if parent is not None
+                else target_island
+            )
+            prompt_cfg = self.config.prompt
+            display_limit = prompt_cfg.num_top_programs + prompt_cfg.num_diverse_programs
+            previous_count = (
+                prompt_cfg.num_previous_attempts
+                if prompt_cfg.num_previous_attempts is not None
+                else prompt_cfg.num_top_programs
+            )
+            prompt_limit = max(0, display_limit, previous_count)
+
+            top_ids: List[str] = []
+            num_islands = len(self.database.islands)
+            if prompt_limit > 0 and 0 <= parent_island < num_islands:
+                island_ids = self.database.islands[parent_island]
+                if len(island_ids) <= prompt_limit:
+                    top_ids = [pid for pid in island_ids if pid in programs_map]
+                    top_ids.sort(
+                        key=lambda pid: _program_rank_key_from_metrics(
+                            programs_map[pid].metrics, feature_dims
+                        ),
+                        reverse=True,
+                    )
+                else:
+                    ranked = (
+                        (_program_rank_key_from_metrics(prog.metrics, feature_dims), pid)
+                        for pid in island_ids
+                        if (prog := programs_map.get(pid)) is not None
+                    )
+                    top_ids = [
+                        pid for _, pid in heapq.nlargest(prompt_limit, ranked, key=itemgetter(0))
+                    ]
+
+            needed_ids = set(top_ids)
+            if parent_id is not None and parent_id in programs_map:
+                needed_ids.add(parent_id)
+            for insp_id in inspiration_ids:
+                if insp_id in programs_map:
+                    needed_ids.add(insp_id)
+
+            dbc = self.config.database
+            novelty_enabled = bool(dbc.embedding_model) and dbc.similarity_threshold > 0.0
+            if novelty_enabled and num_islands > 0:
+                precheck_island = target_island % num_islands
+                precheck_ids = [
+                    pid for pid in self.database.islands[precheck_island] if pid in programs_map
+                ]
+                needed_ids.update(precheck_ids)
+                islands_snapshot: List[List[str]] = [[] for _ in range(num_islands)]
+                islands_snapshot[precheck_island] = precheck_ids
+            else:
+                islands_snapshot = [[] for _ in range(num_islands)]
+
+            artifacts_snapshot: Dict[str, Any] = {}
+            if (max_artifacts is None or max_artifacts > 0) and parent_id is not None:
+                parent_artifacts = self.database.get_artifacts(parent_id)
+                if parent_artifacts:
+                    artifacts_snapshot[parent_id] = parent_artifacts
+
+            return {
+                "programs": {pid: programs_map[pid].to_dict() for pid in needed_ids},
+                "islands": islands_snapshot,
+                "current_island": self.database.current_island,
+                "feature_dimensions": feature_dims,
+                "artifacts": artifacts_snapshot,
+                "island_top_island_id": parent_island,
+                "island_top_program_ids": top_ids,
+            }
+
+        # Unscoped full-snapshot path (backward compatibility for direct callers)
         snapshot = {
-            "programs": {pid: prog.to_dict() for pid, prog in self.database.programs.items()},
+            "programs": {pid: prog.to_dict() for pid, prog in programs_map.items()},
             "islands": [list(island) for island in self.database.islands],
             "current_island": self.database.current_island,
-            "feature_dimensions": self.database.config.feature_dimensions,
+            "feature_dimensions": feature_dims,
             "artifacts": {},  # Will be populated selectively
         }
 
@@ -1145,11 +1282,10 @@ class ProcessParallelController:
         # which would significantly slow worker process initialization. The default limit of 100
         # keeps artifact data under 2MB.
         # Configure via database.max_snapshot_artifacts (None for unlimited).
-        max_artifacts = self.database.config.max_snapshot_artifacts
-        program_ids = list(self.database.programs.keys())
+        program_ids = list(programs_map.keys())
         # The worker reads only the parent's artifacts. Put the parent first so the limit
         # cannot cut it off once the database holds more programs than the limit.
-        if parent_id in self.database.programs:
+        if parent_id in programs_map:
             program_ids.remove(parent_id)
             program_ids.insert(0, parent_id)
         if max_artifacts is not None:
@@ -1962,8 +2098,13 @@ class ProcessParallelController:
                 num_inspirations=inspiration_count,
             )
 
-            # Create database snapshot
-            db_snapshot = self._create_database_snapshot(parent_id=parent.id)
+            # Create minimal scoped database snapshot for this worker iteration
+            inspiration_ids = [insp.id for insp in inspirations]
+            db_snapshot = self._create_database_snapshot(
+                parent_id=parent.id,
+                inspiration_ids=inspiration_ids,
+                target_island=target_island,
+            )
             db_snapshot["sampling_island"] = target_island  # Mark which island this is for
 
             selected_model_index: Optional[int] = None
