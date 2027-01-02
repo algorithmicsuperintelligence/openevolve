@@ -105,7 +105,10 @@ def sanitize_program_for_visualization(program: dict[str, Any]) -> None:
 
 
 def check_json_float(v: Optional[float]) -> bool:
-    return isinstance(v, Number) and not (math.isinf(v) or math.isnan(v))
+    try:
+        return isinstance(v, Number) and math.isfinite(v)
+    except OverflowError:  # an int too large for a float, which JavaScript reads as Infinity
+        return False
 
 
 @app.route("/")
