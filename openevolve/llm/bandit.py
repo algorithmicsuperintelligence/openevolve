@@ -17,14 +17,29 @@ import json
 import math
 import os
 import random
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
 
 from openevolve.config import AdaptiveEnsembleConfig, LLMModelConfig
 
 _STATE_VERSION = 1
 _THOMPSON_PROB_SAMPLES = 512
+_MAX_FLOAT = sys.float_info.max
+
+
+def _safe_positive_ratio(first: float, second: float) -> float:
+    """Return ``first / (first + second)`` for positive finite values without overflow."""
+    total = first + second
+    if math.isfinite(total):
+        return first / total
+    scale = max(first, second)
+    scaled_first = first / scale
+    scaled_second = second / scale
+    return scaled_first / (scaled_first + scaled_second)
 
 
 def _finite_float_or_none(value: Any) -> Optional[float]:
@@ -105,7 +120,13 @@ def compute_bandit_reward(
             imp_score = 1.0 if not math.isfinite(scaled) else math.tanh(scaled)
 
     denom_w = config.valid_reward + config.improvement_weight
-    base_reward = (config.valid_reward + config.improvement_weight * imp_score) / denom_w
+    if math.isfinite(denom_w):
+        base_reward = (config.valid_reward + config.improvement_weight * imp_score) / denom_w
+    else:
+        scale_w = max(config.valid_reward, config.improvement_weight)
+        vr = config.valid_reward / scale_w
+        iw = config.improvement_weight / scale_w
+        base_reward = (vr + iw * imp_score) / (vr + iw)
 
     tok_penalty = 0.0
     if config.cost_penalty_weight > 0.0:
@@ -248,12 +269,21 @@ class BanditEnsembleScheduler:
             best_arms = self._best_ucb_arms(scores)
             chosen = best_arms[0] if len(best_arms) == 1 else self._rng.choice(best_arms)
         else:
-            samples = {
-                i: self._rng.betavariate(self.alphas[i], self.betas[i]) for i in self.active_indices
-            }
-            max_sample = max(samples.values())
-            best_arms = [i for i in self.active_indices if samples[i] == max_sample]
-            chosen = best_arms[0] if len(best_arms) == 1 else self._rng.choice(best_arms)
+            alphas = self.alphas
+            betas = self.betas
+            rng = self._rng
+            max_sample = -1.0
+            sample_best_arms: List[int] = []
+            for i in self.active_indices:
+                sample = rng.betavariate(alphas[i], betas[i])
+                if sample > max_sample:
+                    max_sample = sample
+                    sample_best_arms = [i]
+                elif sample == max_sample:
+                    sample_best_arms.append(i)
+            chosen = (
+                sample_best_arms[0] if len(sample_best_arms) == 1 else rng.choice(sample_best_arms)
+            )
 
         self.selected_counts[chosen] += 1
         self.total_selections += 1
@@ -288,13 +318,17 @@ class BanditEnsembleScheduler:
             self.discounted_reward_sums[i] *= gamma
             # Convex-combination decay avoids floating-point cancellation when a
             # checkpoint is resumed with a larger prior_alpha / prior_beta.
-            self.alphas[i] = one_minus_gamma * a0 + gamma * self.alphas[i]
-            self.betas[i] = one_minus_gamma * b0 + gamma * self.betas[i]
+            decayed_alpha = one_minus_gamma * a0 + gamma * self.alphas[i]
+            decayed_beta = one_minus_gamma * b0 + gamma * self.betas[i]
+            self.alphas[i] = decayed_alpha if math.isfinite(decayed_alpha) else _MAX_FLOAT
+            self.betas[i] = decayed_beta if math.isfinite(decayed_beta) else _MAX_FLOAT
 
         self.discounted_counts[arm_index] += 1.0
         self.discounted_reward_sums[arm_index] += sanitized
-        self.alphas[arm_index] += sanitized
-        self.betas[arm_index] += 1.0 - sanitized
+        updated_alpha = self.alphas[arm_index] + sanitized
+        updated_beta = self.betas[arm_index] + (1.0 - sanitized)
+        self.alphas[arm_index] = updated_alpha if math.isfinite(updated_alpha) else _MAX_FLOAT
+        self.betas[arm_index] = updated_beta if math.isfinite(updated_beta) else _MAX_FLOAT
         self.raw_pulls[arm_index] += 1
         self.raw_reward_sums[arm_index] += sanitized
         self.last_rewards[arm_index] = sanitized
@@ -331,19 +365,32 @@ class BanditEnsembleScheduler:
             for i in best_arms:
                 probs[i] += share
         else:
-            probe_rng = random.Random(0)
-            wins = {i: 0 for i in self.active_indices}
-            for _ in range(_THOMPSON_PROB_SAMPLES):
-                best_idx = self.active_indices[0]
-                best_val = -1.0
-                for i in self.active_indices:
-                    val = probe_rng.betavariate(self.alphas[i], self.betas[i])
-                    if val > best_val:
-                        best_val = val
-                        best_idx = i
-                wins[best_idx] += 1
-            for i in self.active_indices:
-                probs[i] += remaining * (wins[i] / _THOMPSON_PROB_SAMPLES)
+            active = self.active_indices
+            alphas = self.alphas
+            betas = self.betas
+            a0 = alphas[active[0]]
+            b0 = betas[active[0]]
+            if all(alphas[i] == a0 and betas[i] == b0 for i in active[1:]):
+                probs_i = floor + remaining / k
+                for i in active:
+                    probs[i] = probs_i
+            else:
+                probe_rng = np.random.Generator(np.random.SFC64(0))
+                if k == 2:
+                    i0, i1 = active
+                    best = probe_rng.beta(a0, b0, size=_THOMPSON_PROB_SAMPLES)
+                    cand = probe_rng.beta(alphas[i1], betas[i1], size=_THOMPSON_PROB_SAMPLES)
+                    wins1 = int(np.count_nonzero(cand > best))
+                    wins0 = _THOMPSON_PROB_SAMPLES - wins1
+                    probs[i0] += remaining * (wins0 / _THOMPSON_PROB_SAMPLES)
+                    probs[i1] += remaining * (wins1 / _THOMPSON_PROB_SAMPLES)
+                else:
+                    alpha_arr = np.fromiter((alphas[i] for i in active), dtype=np.float64, count=k)
+                    beta_arr = np.fromiter((betas[i] for i in active), dtype=np.float64, count=k)
+                    samples = probe_rng.beta(alpha_arr, beta_arr, size=(_THOMPSON_PROB_SAMPLES, k))
+                    counts = np.bincount(np.argmax(samples, axis=1), minlength=k).tolist()
+                    for pos, arm_idx in enumerate(active):
+                        probs[arm_idx] += remaining * (counts[pos] / _THOMPSON_PROB_SAMPLES)
 
         return probs
 
@@ -380,7 +427,7 @@ class BanditEnsembleScheduler:
                     beta = self.betas[i]
                     entry["alpha"] = alpha
                     entry["beta"] = beta
-                    entry["posterior_mean"] = alpha / (alpha + beta)
+                    entry["posterior_mean"] = _safe_positive_ratio(alpha, beta)
             stats.append(entry)
         return stats
 
