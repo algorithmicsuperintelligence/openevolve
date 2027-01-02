@@ -503,6 +503,47 @@ def search_algorithm():
         asyncio.run(run_test())
 
 
+class TestProgramFileStillInUse(unittest.TestCase):
+    """A timed-out evaluation may still have the program file open, which Windows won't delete"""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.evaluation_file = os.path.join(self.directory.name, "evaluator.py")
+        with open(self.evaluation_file, "w") as f:
+            f.write(
+                "import time\n"
+                "def evaluate(program_path):\n"
+                "    with open(program_path):\n"
+                "        time.sleep(3)\n"
+                "    return {'score': 1.0}\n"
+            )
+
+    def test_timeout_is_reported(self):
+        config = EvaluatorConfig(timeout=1, max_retries=0, cascade_evaluation=False)
+        evaluator = Evaluator(config, self.evaluation_file)
+
+        metrics = asyncio.run(evaluator.evaluate_program("x = 1", "program"))
+
+        self.assertEqual(metrics, {"error": 0.0, "timeout": True})
+        self.assertTrue(evaluator.get_pending_artifacts("program")["timeout"])
+
+    def test_result_is_kept_when_the_file_cannot_be_deleted(self):
+        config = EvaluatorConfig(timeout=10, max_retries=0, cascade_evaluation=False)
+        evaluator = Evaluator(config, self.evaluation_file)
+        evaluator.evaluate_function = lambda program_path: {"score": 1.0}
+
+        with patch(
+            "openevolve.evaluator.os.unlink", side_effect=PermissionError("in use")
+        ) as unlink:
+            with self.assertLogs("openevolve.evaluator", level="WARNING") as logs:
+                metrics = asyncio.run(evaluator.evaluate_program("x = 1", "program"))
+        os.unlink(unlink.call_args.args[0])
+
+        self.assertEqual(metrics, {"score": 1.0})
+        self.assertIn("in use", logs.output[0])
+
+
 if __name__ == "__main__":
     # Run with verbose output to see test progress
     unittest.main(verbosity=2)
