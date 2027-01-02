@@ -5,6 +5,7 @@ Program database for OpenEvolve
 import asyncio
 import base64
 import copy
+import heapq
 import json
 import logging
 import math
@@ -39,6 +40,7 @@ from openevolve.utils.code_utils import calculate_edit_distance
 from openevolve.utils.metrics_utils import (
     fits_in_float,
     get_fitness_score,
+    is_failed_evaluation,
     safe_numeric_average,
 )
 
@@ -170,7 +172,7 @@ class Program:
                 data = {**data, "changes_description": "empty"}
 
         # Get the valid field names for the Program dataclass
-        valid_fields = {f.name for f in fields(cls)}
+        valid_fields = _PROGRAM_FIELD_SET if cls is Program else {f.name for f in fields(cls)}
 
         # Filter the data to only include valid fields
         filtered_data = {k: v for k, v in data.items() if k in valid_fields}
@@ -183,9 +185,14 @@ class Program:
         return cls(**filtered_data)
 
 
-# Field order of Program, resolved once. to_dict() walks this instead of calling
-# dataclasses.fields() on every call.
+# Field order and set of Program, resolved once. to_dict() and from_dict() walk
+# these instead of calling dataclasses.fields() on every call.
 _PROGRAM_FIELD_NAMES = tuple(f.name for f in fields(Program))
+_PROGRAM_FIELD_SET = frozenset(_PROGRAM_FIELD_NAMES)
+
+# Target byte size per L2-tiled SGEMV chunk (~1 MiB stays inside private L2 cache
+# on modern CPUs and avoids multi-threaded BLAS barrier contention on high-core hosts).
+_SGEMV_TARGET_CHUNK_BYTES = 1024 * 1024
 
 
 def _cosine_similarity_vectors(vec1: List[float], vec2: List[float]) -> float:
@@ -207,6 +214,214 @@ def _cosine_similarity_vectors(vec1: List[float], vec2: List[float]) -> float:
         return 0.0
 
     return float(np.dot(arr1, arr2) / (norm_a * norm_b))
+
+
+class _IslandEmbeddingIndex:
+    """Contiguous float32 unit-vector matrix for L2-tiled BLAS novelty search.
+
+    Maintains a growable row-major float32 matrix of unit-normalized embeddings
+    for one embedding dimension on an island. Incremental add/remove is O(D) /
+    O(1) swap-with-last, and queries run L2-cache-tiled SGEMV followed by exact
+    ``_cosine_similarity_vectors`` verification on candidates near or above the
+    similarity threshold.
+    """
+
+    __slots__ = (
+        "dim",
+        "_chunk_rows",
+        "_pids",
+        "_pid_to_row",
+        "_raw_refs",
+        "_unit_matrix",
+        "_count",
+        "_known_ids",
+    )
+
+    def __init__(self, dim: int, initial_capacity: int = 64) -> None:
+        self.dim = dim
+        self._chunk_rows = max(64, _SGEMV_TARGET_CHUNK_BYTES // max(1, dim * 4))
+        cap = max(16, initial_capacity)
+        self._pids: List[str] = []
+        self._pid_to_row: Dict[str, int] = {}
+        self._raw_refs: List[Optional[List[float]]] = []
+        self._unit_matrix: np.ndarray = np.empty((cap, dim), dtype=np.float32)
+        self._count: int = 0
+        self._known_ids: Set[str] = set()
+
+    def __len__(self) -> int:
+        return self._count
+
+    def _grow(self, min_cap: int) -> None:
+        new_cap = self._unit_matrix.shape[0]
+        while new_cap < min_cap:
+            new_cap *= 2
+        new_mat = np.empty((new_cap, self.dim), dtype=np.float32)
+        new_mat[: self._count] = self._unit_matrix[: self._count]
+        self._unit_matrix = new_mat
+
+    def upsert(self, pid: str, embedding: Optional[List[float]]) -> None:
+        self._known_ids.add(pid)
+        if not embedding or len(embedding) != self.dim:
+            self._remove_row(pid)
+            return
+        vec = np.asarray(embedding, dtype=np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm == 0.0:
+            self._remove_row(pid)
+            return
+        unit_vec = vec / norm
+
+        row = self._pid_to_row.get(pid)
+        if row is None:
+            if self._count >= self._unit_matrix.shape[0]:
+                self._grow(self._count + 1)
+            row = self._count
+            self._count += 1
+            self._pids.append(pid)
+            self._pid_to_row[pid] = row
+            self._raw_refs.append(embedding)
+        else:
+            self._raw_refs[row] = embedding
+        self._unit_matrix[row] = unit_vec
+
+    def _remove_row(self, pid: str) -> None:
+        row = self._pid_to_row.pop(pid, None)
+        if row is None:
+            return
+        last = self._count - 1
+        self._count = last
+        if row != last:
+            moved_pid = self._pids[last]
+            self._pids[row] = moved_pid
+            self._pid_to_row[moved_pid] = row
+            self._raw_refs[row] = self._raw_refs[last]
+            self._unit_matrix[row] = self._unit_matrix[last]
+        self._pids.pop()
+        self._raw_refs.pop()
+
+    def remove(self, pid: str) -> None:
+        self._known_ids.discard(pid)
+        self._remove_row(pid)
+
+    def sync(self, island_ids: Set[str], programs: Dict[str, Program]) -> None:
+        """Incrementally synchronize index state with ``island_ids`` and ``programs``."""
+        if island_ids == self._known_ids:
+            return
+        for pid in self._known_ids - island_ids:
+            self.remove(pid)
+        for pid in island_ids - self._known_ids:
+            self._known_ids.add(pid)
+            prog = programs.get(pid)
+            emb = prog.embedding if prog is not None else None
+            if not emb:
+                if prog is not None:
+                    logger.warning(f"Program {prog.id} has no embedding, skipping similarity check")
+                continue
+            if len(emb) == self.dim:
+                self.upsert(pid, emb)
+
+    def find_most_similar(
+        self, query_emb: List[float], threshold: float
+    ) -> Tuple[Optional[str], float]:
+        """Return ``(pid, exact_similarity)`` for the closest island member >= threshold."""
+        n = self._count
+        if n == 0 or not query_emb or len(query_emb) != self.dim:
+            return None, float("-inf")
+
+        q = np.asarray(query_emb, dtype=np.float32)
+        norm_q = float(np.linalg.norm(q))
+        if norm_q == 0.0:
+            return None, float("-inf")
+        q_unit = q / norm_q
+
+        mat = self._unit_matrix[:n]
+        chunk_rows = self._chunk_rows
+        margin = threshold - 1e-4
+
+        best_pid: Optional[str] = None
+        exact_max = float("-inf")
+        for start in range(0, n, chunk_rows):
+            end = start + chunk_rows
+            if end > n:
+                end = n
+            sims = mat[start:end] @ q_unit
+            hits = np.flatnonzero(sims >= margin)
+            if len(hits):
+                for h in hits:
+                    ri = start + int(h)
+                    raw_vec = self._raw_refs[ri]
+                    if raw_vec is None:
+                        continue
+                    exact_sim = _cosine_similarity_vectors(query_emb, raw_vec)
+                    if exact_sim >= max(exact_max, threshold):
+                        exact_max = exact_sim
+                        best_pid = self._pids[ri]
+
+        return best_pid, exact_max
+
+
+class _IslandNoveltyIndex:
+    """Per-island container holding contiguous indices keyed by embedding dimension."""
+
+    __slots__ = ("_by_dim", "_known_ids", "_missing_ids")
+
+    def __init__(self) -> None:
+        self._by_dim: Dict[int, _IslandEmbeddingIndex] = {}
+        self._known_ids: Set[str] = set()
+        self._missing_ids: Set[str] = set()
+
+    def upsert(self, pid: str, embedding: Optional[List[float]]) -> None:
+        self._known_ids.add(pid)
+        if not embedding:
+            self._missing_ids.add(pid)
+            for eidx in self._by_dim.values():
+                eidx._remove_row(pid)
+            return
+        self._missing_ids.discard(pid)
+        dim = len(embedding)
+        emb_idx = self._by_dim.get(dim)
+        if emb_idx is None:
+            emb_idx = _IslandEmbeddingIndex(dim)
+            self._by_dim[dim] = emb_idx
+        emb_idx.upsert(pid, embedding)
+        if len(self._by_dim) > 1:
+            for other_dim, other_idx in self._by_dim.items():
+                if other_dim != dim:
+                    other_idx._remove_row(pid)
+
+    def remove(self, pid: str) -> None:
+        self._known_ids.discard(pid)
+        self._missing_ids.discard(pid)
+        for eidx in self._by_dim.values():
+            eidx._remove_row(pid)
+
+    def sync(self, island_ids: Set[str], programs: Dict[str, Program]) -> None:
+        if island_ids == self._known_ids:
+            if self._missing_ids:
+                for pid in list(self._missing_ids):
+                    prog = programs.get(pid)
+                    if prog is not None and prog.embedding:
+                        self.upsert(pid, prog.embedding)
+            return
+        for pid in self._known_ids - island_ids:
+            self.remove(pid)
+        for pid in island_ids - self._known_ids:
+            prog = programs.get(pid)
+            emb = prog.embedding if prog is not None else None
+            if not emb:
+                self.upsert(pid, None)
+                if prog is not None:
+                    logger.warning(f"Program {prog.id} has no embedding, skipping similarity check")
+                continue
+            self.upsert(pid, emb)
+
+    def find_most_similar(
+        self, query_emb: List[float], threshold: float
+    ) -> Tuple[Optional[str], float]:
+        idx = self._by_dim.get(len(query_emb))
+        if idx is None:
+            return None, float("-inf")
+        return idx.find_most_similar(query_emb, threshold)
 
 
 _novelty_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -293,6 +508,8 @@ def evaluate_novelty(
     embedding_client,
     similarity_threshold: float,
     novelty_llm: Any,
+    *,
+    island_index: Optional[_IslandNoveltyIndex] = None,
 ) -> Tuple[bool, Optional[List[float]]]:
     """Decide whether ``program`` is novel against ``island_ids``.
 
@@ -307,10 +524,88 @@ def evaluate_novelty(
 
     embd = embedding_client.get_embedding(program.code)
 
+    if island_index is not None:
+        if embd:
+            max_smlty_pid, _ = island_index.find_most_similar(embd, similarity_threshold)
+            if max_smlty_pid is not None and max_smlty_pid in programs:
+                return llm_judge_novelty(program, programs[max_smlty_pid], novelty_llm), embd
+        return True, embd
+
+    if not embd:
+        return True, embd
+
+    # Stateless batched BLAS path when evaluating directly without a prebuilt index
+    island_id_list = list(island_ids)
+    if len(island_id_list) >= 32:
+        dim = len(embd)
+        q = np.asarray(embd, dtype=np.float32)
+        norm_q = float(np.linalg.norm(q))
+        if norm_q == 0.0:
+            return True, embd
+        q_unit = q / norm_q
+
+        chunk_rows = max(64, _SGEMV_TARGET_CHUNK_BYTES // max(1, dim * 4))
+        chunk_vecs: List[List[float]] = []
+        chunk_pids: List[str] = []
+        batched_best_pid: Optional[str] = None
+        batched_best_sim = float("-inf")
+        margin = similarity_threshold - 1e-4
+
+        def _flush_chunk() -> None:
+            nonlocal batched_best_pid, batched_best_sim
+            mat = np.asarray(chunk_vecs, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1)
+            valid = norms > 0.0
+            if not np.any(valid):
+                return
+            sims = np.zeros(len(chunk_vecs), dtype=np.float32)
+            if bool(valid.all()):
+                sims = (mat @ q_unit) / norms
+            else:
+                sims[valid] = (mat[valid] @ q_unit) / norms[valid]
+            hits = np.flatnonzero(sims >= margin)
+            for h in hits:
+                hi = int(h)
+                pid_h = chunk_pids[hi]
+                exact_sim = _cosine_similarity_vectors(embd, chunk_vecs[hi])
+                if exact_sim >= max(batched_best_sim, similarity_threshold):
+                    batched_best_sim = exact_sim
+                    batched_best_pid = pid_h
+
+        for pid in island_id_list:
+            other = programs.get(pid)
+            if other is None:
+                continue
+            other_emb = other.embedding
+            if other_emb is None:
+                logger.warning(f"Program {other.id} has no embedding, skipping similarity check")
+                continue
+            if len(other_emb) == dim:
+                chunk_vecs.append(other_emb)
+                chunk_pids.append(pid)
+                if len(chunk_vecs) >= chunk_rows:
+                    _flush_chunk()
+                    chunk_vecs.clear()
+                    chunk_pids.clear()
+            else:
+                if not other_emb:
+                    continue
+                similarity = _cosine_similarity_vectors(embd, other_emb)
+                if similarity >= max(batched_best_sim, similarity_threshold):
+                    batched_best_sim = similarity
+                    batched_best_pid = pid
+
+        if chunk_vecs:
+            _flush_chunk()
+
+        if batched_best_pid is None:
+            return True, embd
+        return llm_judge_novelty(program, programs[batched_best_pid], novelty_llm), embd
+
     max_smlty = float("-inf")
     max_smlty_pid = None
 
-    for pid in island_ids:
+    for pid in island_id_list:
         other = programs.get(pid)
         if other is None:
             continue
@@ -385,6 +680,7 @@ class ProgramDatabase:
 
         # Island populations
         self.islands: List[Set[str]] = [set() for _ in range(config.num_islands)]
+        self._island_novelty_indices: Dict[int, _IslandNoveltyIndex] = {}
 
         # Island management attributes
         self.current_island: int = 0
@@ -718,12 +1014,18 @@ class ProgramDatabase:
                 # Remove replaced program from island set to keep it consistent with feature map
                 # This prevents accumulation of stale/replaced programs in the island
                 self.islands[island_idx].discard(existing_program_id)
+                novelty_index = self._island_novelty_indices.get(island_idx)
+                if novelty_index is not None:
+                    novelty_index.remove(existing_program_id)
                 replaced_program_id = existing_program_id
 
             island_feature_map[feature_key] = program.id
 
         # Add to island
         self.islands[island_idx].add(program.id)
+        novelty_index = self._island_novelty_indices.get(island_idx)
+        if novelty_index is not None:
+            novelty_index.upsert(program.id, program.embedding)
 
         # Track which island this program belongs to
         program.metadata["island"] = island_idx
@@ -896,33 +1198,26 @@ class ProgramDatabase:
                 self.best_program_id = None
 
         if metric:
-            # Sort by specific metric
-            sorted_programs = sorted(
-                [p for p in self.programs.values() if metric in p.metrics],
-                key=lambda p: self._metric_rank_key(p, metric),
-                reverse=True,
+            matching = [p for p in self.programs.values() if metric in p.metrics]
+            best_program = (
+                max(matching, key=lambda p: self._metric_rank_key(p, metric)) if matching else None
             )
-            if sorted_programs:
-                logger.debug(f"Found best program by metric '{metric}': {sorted_programs[0].id}")
+            if best_program is not None:
+                logger.debug(f"Found best program by metric '{metric}': {best_program.id}")
         else:
-            # Sort by fitness (excluding feature dimensions) while keeping valid
+            # Rank by fitness (excluding feature dimensions) while keeping valid
             # negative-score solutions ahead of failed/timed-out evaluations.
-            sorted_programs = sorted(
-                self.programs.values(),
-                key=self._program_rank_key,
-                reverse=True,
-            )
-            if sorted_programs:
-                logger.debug(f"Found best program by fitness score: {sorted_programs[0].id}")
+            best_program = max(self.programs.values(), key=self._program_rank_key)
+            logger.debug(f"Found best program by fitness score: {best_program.id}")
 
         # Update the best program tracking if we found a better program
         if (
             not metric
-            and sorted_programs
-            and (self.best_program_id is None or sorted_programs[0].id != self.best_program_id)
+            and best_program is not None
+            and (self.best_program_id is None or best_program.id != self.best_program_id)
         ):
             old_id = self.best_program_id
-            self.best_program_id = sorted_programs[0].id
+            self.best_program_id = best_program.id
             logger.info(f"Updated best program tracking from {old_id} to {self.best_program_id}")
 
             # Also log the scores to help understand the update
@@ -938,7 +1233,7 @@ class ProgramDatabase:
                     f"Score change: {old_score:.4f} → {new_score:.4f} ({new_score-old_score:+.4f})"
                 )
 
-        return sorted_programs[0] if sorted_programs else None
+        return best_program
 
     def get_top_programs(
         self, n: int = 10, metric: Optional[str] = None, island_idx: Optional[int] = None
@@ -960,16 +1255,15 @@ class ProgramDatabase:
         if island_idx is not None and (island_idx < 0 or island_idx >= len(self.islands)):
             raise IndexError(f"Island index {island_idx} is out of range (0-{len(self.islands)-1})")
 
-        if not self.programs:
+        if not self.programs or n <= 0:
             return []
 
         # Get candidate programs
         if island_idx is not None:
             # Island-specific query
-            island_programs = [
+            candidates = [
                 self.programs[pid] for pid in self.islands[island_idx] if pid in self.programs
             ]
-            candidates = island_programs
         else:
             # Global query
             candidates = list(self.programs.values())
@@ -978,22 +1272,34 @@ class ProgramDatabase:
             return []
 
         if metric:
-            # Sort by specific metric
-            sorted_programs = sorted(
-                [p for p in candidates if metric in p.metrics],
+            matching = [p for p in candidates if metric in p.metrics]
+            if not matching:
+                return []
+            if n >= len(matching):
+                return sorted(
+                    matching,
+                    key=lambda p: self._metric_rank_key(p, metric),
+                    reverse=True,
+                )
+            return heapq.nlargest(
+                n,
+                matching,
                 key=lambda p: self._metric_rank_key(p, metric),
-                reverse=True,
             )
-        else:
-            # Sort by combined_score if available, otherwise by average of non-feature
-            # numeric metrics, keeping valid negative-score solutions ahead of failures.
-            sorted_programs = sorted(
+
+        # Sort by combined_score if available, otherwise by average of non-feature
+        # numeric metrics, keeping valid negative-score solutions ahead of failures.
+        if n >= len(candidates):
+            return sorted(
                 candidates,
                 key=self._program_rank_key,
                 reverse=True,
             )
-
-        return sorted_programs[:n]
+        return heapq.nlargest(
+            n,
+            candidates,
+            key=self._program_rank_key,
+        )
 
     def save(self, path: Optional[str] = None, iteration: int = 0) -> None:
         """
@@ -1160,6 +1466,7 @@ class ProgramDatabase:
         # Initialize empty islands
         num_islands = max(len(saved_islands), self.config.num_islands)
         self.islands = [set() for _ in range(num_islands)]
+        self._island_novelty_indices.clear()
 
         # Retain saved cells and initialize maps for any newly configured islands.
         self.island_feature_maps.extend(
@@ -1459,6 +1766,14 @@ class ProgramDatabase:
             True if novel, False otherwise
         """
         program = self.programs[program_id]
+        island_index: Optional[_IslandNoveltyIndex] = None
+        if self.embedding_client is not None and self.similarity_threshold > 0.0:
+            island_index = self._island_novelty_indices.get(island_idx)
+            if island_index is None:
+                island_index = _IslandNoveltyIndex()
+                self._island_novelty_indices[island_idx] = island_index
+            island_index.sync(self.islands[island_idx], self.programs)
+
         is_novel, embd = evaluate_novelty(
             program,
             self.programs,
@@ -1466,9 +1781,12 @@ class ProgramDatabase:
             self.embedding_client,
             self.similarity_threshold,
             self.novelty_llm,
+            island_index=island_index,
         )
         if embd is not None:
             program.embedding = embd
+            if is_novel and island_index is not None and program.id in self.islands[island_idx]:
+                island_index.upsert(program.id, embd)
         return is_novel
 
     def _metric_rank_key(self, program: Program, metric: str) -> Any:
@@ -1491,8 +1809,6 @@ class ProgramDatabase:
         non-finite evaluations (`0`) so a failure returning `{"combined_score": 0.0, "error": ...}`
         cannot outscore or displace a valid negative-score solution (e.g. `loss = -5.0`).
         """
-        from openevolve.utils.metrics_utils import is_failed_evaluation
-
         fitness = get_fitness_score(program.metrics, self.config.feature_dimensions)
         if (
             not program.metrics
@@ -2290,18 +2606,26 @@ class ProgramDatabase:
             for island_map in self.island_feature_maps:
                 elite_ids.update(island_map.values())
             # Within each tier, failed evaluations go before valid ones whatever their score.
-            non_elite = sorted(
-                [p for p in all_programs if p.id not in elite_ids and p.id not in protected_ids],
-                key=self._program_rank_key,
-            )
-            elite = sorted(
-                [p for p in all_programs if p.id in elite_ids and p.id not in protected_ids],
-                key=self._program_rank_key,
-            )
-            programs_to_remove = non_elite[:num_to_remove]
+            non_elite_pool = [
+                p for p in all_programs if p.id not in elite_ids and p.id not in protected_ids
+            ]
+            if num_to_remove >= len(non_elite_pool):
+                programs_to_remove = sorted(non_elite_pool, key=self._program_rank_key)
+            else:
+                programs_to_remove = heapq.nsmallest(
+                    num_to_remove, non_elite_pool, key=self._program_rank_key
+                )
             if len(programs_to_remove) < num_to_remove:
                 remaining = num_to_remove - len(programs_to_remove)
-                programs_to_remove.extend(elite[:remaining])
+                elite_pool = [
+                    p for p in all_programs if p.id in elite_ids and p.id not in protected_ids
+                ]
+                if remaining >= len(elite_pool):
+                    programs_to_remove.extend(sorted(elite_pool, key=self._program_rank_key))
+                else:
+                    programs_to_remove.extend(
+                        heapq.nsmallest(remaining, elite_pool, key=self._program_rank_key)
+                    )
 
         # Remove the selected programs
         for program in programs_to_remove:
@@ -2733,34 +3057,72 @@ class ProgramDatabase:
         if len(all_programs) <= self.diversity_reference_size:
             self.diversity_reference_set = [p.code for p in all_programs]
         else:
-            # Select programs with maximum diversity
-            selected = []
-            remaining = all_programs.copy()
+            # Precompute per-program character bitmasks (pure ASCII via int.bit_count,
+            # mixed/Unicode via frozenset fallback) and maintain incremental min
+            # diversity to the selected set in O(k * N) instead of O(k^2 * N).
+            ascii_bits = tuple(1 << i for i in range(128))
+            shapes: List[Tuple[str, int, int, Any]] = []
+            for prog in all_programs:
+                code = prog.code
+                code_len = len(code)
+                line_cnt = code.count("\n")
+                try:
+                    mask = 0
+                    for b in set(code.encode("ascii")):
+                        mask |= ascii_bits[b]
+                    shapes.append((code, code_len, line_cnt, mask))
+                except UnicodeEncodeError:
+                    shapes.append((code, code_len, line_cnt, frozenset(code)))
+
+            def _pair_div(s1: Tuple[str, int, int, Any], s2: Tuple[str, int, int, Any]) -> float:
+                if s1[0] == s2[0]:
+                    return 0.0
+                m1 = s1[3]
+                m2 = s2[3]
+                if type(m1) is int and type(m2) is int:
+                    char_diff = (m1 ^ m2).bit_count()
+                elif type(m1) is int:
+                    char_diff = len(frozenset(chr(b) for b in range(128) if (m1 >> b) & 1) ^ m2)
+                elif type(m2) is int:
+                    char_diff = len(m1 ^ frozenset(chr(b) for b in range(128) if (m2 >> b) & 1))
+                else:
+                    char_diff = len(m1 ^ m2)
+                return abs(s1[1] - s2[1]) * 0.1 + abs(s1[2] - s2[2]) * 10 + char_diff * 0.5
+
+            selected_shapes: List[Tuple[str, int, int, Any]] = []
+            remaining = list(range(len(all_programs)))
 
             # Start with a random program
             first_idx = random.randint(0, len(remaining) - 1)
-            selected.append(remaining.pop(first_idx))
+            first_prog_idx = remaining.pop(first_idx)
+            first_shape = shapes[first_prog_idx]
+            selected_shapes.append(first_shape)
 
-            # Greedily add programs that maximize diversity to selected set
-            while len(selected) < self.diversity_reference_size and remaining:
-                max_diversity = -1
+            # Maintain exact minimum diversity from each remaining candidate to selected_shapes
+            min_divs = [_pair_div(shapes[idx], first_shape) for idx in remaining]
+
+            # Greedily add programs that maximize minimum diversity to selected set
+            while len(selected_shapes) < self.diversity_reference_size and remaining:
+                max_diversity = -1.0
                 best_idx = -1
 
-                for i, candidate in enumerate(remaining):
-                    # Calculate minimum diversity to selected programs
-                    min_div = float("inf")
-                    for selected_prog in selected:
-                        div = self._fast_code_diversity(candidate.code, selected_prog.code)
-                        min_div = min(min_div, div)
-
-                    if min_div > max_diversity:
-                        max_diversity = min_div
+                for i, div in enumerate(min_divs):
+                    if div > max_diversity:
+                        max_diversity = div
                         best_idx = i
 
                 if best_idx >= 0:
-                    selected.append(remaining.pop(best_idx))
+                    chosen_idx = remaining.pop(best_idx)
+                    del min_divs[best_idx]
+                    chosen_shape = shapes[chosen_idx]
+                    selected_shapes.append(chosen_shape)
+                    if len(selected_shapes) < self.diversity_reference_size and remaining:
+                        for i, cand_idx in enumerate(remaining):
+                            d = _pair_div(shapes[cand_idx], chosen_shape)
+                            if d < min_divs[i]:
+                                min_divs[i] = d
 
-            self.diversity_reference_set = [p.code for p in selected]
+            self.diversity_reference_set = [s[0] for s in selected_shapes]
 
         logger.debug(
             f"Updated diversity reference set with {len(self.diversity_reference_set)} programs"
