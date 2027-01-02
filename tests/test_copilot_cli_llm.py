@@ -65,8 +65,23 @@ class TestCopilotCLILLM(unittest.TestCase):
         mock_run.assert_called_once()
         cmd = mock_run.call_args[0][0]
         self.assertEqual(cmd[0], "copilot")
-        self.assertEqual(cmd[cmd.index("-p") + 1], "test prompt")
+        # Copilot ignores stdin when -p is given.
+        self.assertNotIn("-p", cmd)
+        self.assertNotIn("test prompt", cmd)
+        self.assertEqual(mock_run.call_args.kwargs["input"], "test prompt")
         self.assertEqual(cmd[cmd.index("--model") + 1], "claude-sonnet-4.6")
+
+    @patch("openevolve.llm.copilot_cli.subprocess.run")
+    def test_large_prompt_not_passed_as_argument(self, mock_run):
+        # Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN); a prompt that
+        # carries a few parent programs easily exceeds it, so it must go through stdin.
+        mock_run.return_value = _ok()
+        llm = CopilotCLILLM(_make_cfg())
+        prompt = "x" * 200_000
+        asyncio.run(llm.generate(prompt))
+        cmd = mock_run.call_args[0][0]
+        self.assertTrue(all(len(arg) < 128 * 1024 for arg in cmd))
+        self.assertEqual(mock_run.call_args.kwargs["input"], prompt)
 
     @patch("openevolve.llm.copilot_cli.subprocess.run")
     def test_non_interactive_flags_are_set(self, mock_run):
@@ -88,8 +103,7 @@ class TestCopilotCLILLM(unittest.TestCase):
         mock_run.return_value = _ok()
         llm = CopilotCLILLM(_make_cfg())
         asyncio.run(llm.generate("prompt", system_message="You are an expert."))
-        cmd = mock_run.call_args[0][0]
-        self.assertEqual(cmd[cmd.index("-p") + 1], "You are an expert.\n\nprompt")
+        self.assertEqual(mock_run.call_args.kwargs["input"], "You are an expert.\n\nprompt")
 
     @patch("openevolve.llm.copilot_cli.subprocess.run")
     def test_reasoning_effort_forwarded(self, mock_run):
@@ -184,7 +198,7 @@ class TestCopilotCLILLM(unittest.TestCase):
             )
         )
         self.assertEqual(result, "ctx response")
-        prompt = mock_run.call_args[0][0][2]
+        prompt = mock_run.call_args.kwargs["input"]
         self.assertEqual(prompt, "sys\n\nfirst\n\nsecond")
         self.assertNotIn("ignored", prompt)
 
