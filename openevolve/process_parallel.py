@@ -327,7 +327,7 @@ def _worker_init(
         pkg_logger.setLevel(
             getattr(_logging, str(config_dict.get("log_level", "INFO")).upper(), _logging.INFO)
         )
-        file_handler = _logging.FileHandler(log_file)
+        file_handler = _logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setFormatter(
             _logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
         )
