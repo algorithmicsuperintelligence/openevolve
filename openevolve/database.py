@@ -28,6 +28,7 @@ import numpy as np
 
 from openevolve.config import DatabaseConfig
 from openevolve.lexicase import EpsilonLexicaseSelector
+from openevolve.pareto import ParetoSelector
 from openevolve.population import (
     ArchiveDecision,
     MigrationMove,
@@ -350,12 +351,19 @@ class ProgramDatabase:
     ):
         self.config = config
         self.population_strategy = population_strategy
+        if hasattr(config, "validate_selection"):
+            config.validate_selection()
 
         # Opt-in epsilon-lexicase parent selection with an isolated RNG.
         # Built before load() so a checkpoint can restore its RNG state.
         self._lexicase_selector: Optional[EpsilonLexicaseSelector] = (
             EpsilonLexicaseSelector(config.lexicase_selection, config.random_seed)
             if getattr(config, "lexicase_selection", None) is not None
+            else None
+        )
+        self._pareto_selector: ParetoSelector | None = (
+            ParetoSelector(config.pareto_selection, config.random_seed)
+            if getattr(config, "pareto_selection", None) is not None
             else None
         )
 
@@ -709,9 +717,7 @@ class ProgramDatabase:
                     )
 
                     # use MAP-Elites to manage archive
-                    if existing_program_id in self.archive and not (
-                        self.population_strategy and self.population_strategy.archive
-                    ):
+                    if existing_program_id in self.archive and not self._independent_archive():
                         self.archive.discard(existing_program_id)
                         self.archive.add(program.id)
 
@@ -780,6 +786,13 @@ class ProgramDatabase:
         # Select parent program
         parent = self._sample_parent(skip_opt_in=_skip_opt_in)
 
+        # A fallback parent may belong to another island. There are no local
+        # trade-offs to show when the requested island had no live members.
+        if self._uses_pareto_inspirations() and (
+            _skip_opt_in or parent.id not in self.islands[self.current_island]
+        ):
+            return parent, []
+
         # Select inspirations
         if num_inspirations is None:
             num_inspirations = 5  # Default for backward compatibility
@@ -816,11 +829,12 @@ class ProgramDatabase:
         # Explicit fallback convention: when the requested island has no usable
         # programs (empty, or every reference is stale), fall back to the
         # default global sampling rules WITHOUT custom parent selection, so a
-        # hook or the lexicase selector never picks from a different island.
+        # hook or built-in selector never picks from a different island.
         # With no custom selection active this is exactly the legacy path.
         custom_active = bool(
             (self.population_strategy and self.population_strategy.select_parent)
             or self._lexicase_selector is not None
+            or self._pareto_selector is not None
         )
         if not island_programs or (
             custom_active and not any(pid in self.programs for pid in island_programs)
@@ -830,7 +844,7 @@ class ProgramDatabase:
             )
             return self.sample(num_inspirations, _skip_opt_in=True)
 
-        # Opt-in parent selection (strategy hook or epsilon-lexicase) replaces
+        # Opt-in parent selection (strategy hook or built-in selector) replaces
         # the exploration/exploitation/random draw; default path is untouched.
         parent = self._opt_in_parent(island_id)
         if parent is not None:
@@ -940,6 +954,31 @@ class ProgramDatabase:
 
         return sorted_programs[0] if sorted_programs else None
 
+    def _candidate_metrics(self, island_idx: int | None) -> dict[str, dict[str, Any]]:
+        """Reference live metrics for one island or the full stored population."""
+        if island_idx is None:
+            return {pid: program.metrics for pid, program in self.programs.items()}
+        if not 0 <= island_idx < len(self.islands):
+            raise IndexError(f"Island index {island_idx} is out of range (0-{len(self.islands)-1})")
+        return {
+            pid: self.programs[pid].metrics
+            for pid in self.islands[island_idx]
+            if pid in self.programs
+        }
+
+    def get_pareto_front(self, island_idx: int | None = None) -> list[Program]:
+        """Return the first front in ID order, or an empty list when disabled."""
+        if self._pareto_selector is None:
+            return []
+        ranks = self._pareto_selector.rank_population(self._candidate_metrics(island_idx))
+        return [self.programs[pid] for pid in ranks.fronts[0]] if ranks.fronts else []
+
+    def get_pareto_summary(self, island_idx: int | None = None) -> dict[str, Any] | None:
+        """Summarize global or island trade-offs without advancing the selector."""
+        if self._pareto_selector is None:
+            return None
+        return self._pareto_selector.summarize(self._candidate_metrics(island_idx))
+
     def get_top_programs(
         self, n: int = 10, metric: Optional[str] = None, island_idx: Optional[int] = None
     ) -> List[Program]:
@@ -1045,6 +1084,8 @@ class ProgramDatabase:
         }
         if self._lexicase_selector is not None:
             metadata["lexicase_rng_state"] = self._lexicase_selector.get_state()
+        if self._pareto_selector is not None:
+            metadata["pareto_rng_state"] = self._pareto_selector.get_state()
 
         with open(os.path.join(save_path, "metadata.json"), "w") as f:
             f.write(json.dumps(metadata))
@@ -1122,6 +1163,11 @@ class ProgramDatabase:
                     self._lexicase_selector.set_state(metadata["lexicase_rng_state"])
                 except (TypeError, ValueError, IndexError) as e:
                     raise ValueError(f"Invalid checkpoint lexicase_rng_state: {e}") from e
+            if self._pareto_selector is not None and "pareto_rng_state" in metadata:
+                try:
+                    self._pareto_selector.set_state(metadata["pareto_rng_state"])
+                except ValueError as e:
+                    raise ValueError(f"Invalid checkpoint pareto_rng_state: {e}") from e
 
             logger.info(f"Loaded database metadata with last_iteration={self.last_iteration}")
             if self.feature_stats:
@@ -1528,6 +1574,22 @@ class ProgramDatabase:
 
         return self._program_rank_key(program1) > self._program_rank_key(program2)
 
+    def _independent_archive(self) -> bool:
+        """A strategy or crowding archive may keep displaced MAP-Elites cell owners."""
+        return (
+            bool(self.population_strategy and self.population_strategy.archive)
+            or self._uses_pareto_archive()
+        )
+
+    def _uses_pareto_archive(self) -> bool:
+        """Only the built-in crowding archive participates in Pareto eviction ordering."""
+        return (
+            self._pareto_selector is not None
+            and self.config.pareto_selection is not None
+            and self.config.pareto_selection.archive_strategy == "nsga2_crowding"
+            and not (self.population_strategy and self.population_strategy.archive)
+        )
+
     def _update_archive(self, program: Program) -> None:
         """
         Update the archive of elite programs
@@ -1563,6 +1625,24 @@ class ProgramDatabase:
             if decision.evict_id is not None:
                 self.archive.remove(decision.evict_id)
             self.archive.add(program.id)
+            return
+
+        if self._uses_pareto_archive() and self._pareto_selector is not None:
+            pool = {pid for pid in self.archive if pid in self.programs} | {program.id}
+            if len(pool) > self.config.archive_size:
+                metrics = {pid: self.programs[pid].metrics for pid in pool}
+                self.archive = set(
+                    self._pareto_selector.select_archive(metrics, self.config.archive_size)
+                )
+                # A previously displaced cell owner may now have lost its last reference.
+                for evicted in pool - self.archive - {program.id}:
+                    self._remove_program_if_orphaned(evicted)
+            else:
+                self.archive = pool
+            return
+
+        if self._pareto_selector is not None and self.config.archive_size <= 0:
+            self.archive.clear()
             return
 
         # If archive not full, add program
@@ -1698,8 +1778,7 @@ class ProgramDatabase:
         """Custom parent selection for one island; None keeps the default sampler.
 
         A ``select_parent`` strategy hook takes precedence over the built-in
-        epsilon-lexicase selector. The built-in path reads only the configured
-        case metrics of island members and never copies the population.
+        lexicase or Pareto selector. Both read live metrics of island members.
         Islands with no existing programs are skipped entirely (the hook is
         never invoked with an empty candidate set).
         """
@@ -1721,13 +1800,9 @@ class ProgramDatabase:
                     )
             return self.programs[chosen]
 
-        if self._lexicase_selector is not None:
-            candidates = {
-                pid: self.programs[pid].metrics
-                for pid in self.islands[island_id]
-                if pid in self.programs
-            }
-            chosen_id = self._lexicase_selector.select(candidates)
+        selector = self._lexicase_selector or self._pareto_selector
+        if selector is not None:
+            chosen_id = selector.select(self._candidate_metrics(island_id))
             if chosen_id is not None:
                 return self.programs[chosen_id]
         return None
@@ -2024,6 +2099,16 @@ class ProgramDatabase:
             parent_id = random.choice(valid_archive)
             return self.programs[parent_id]
 
+    def _uses_pareto_inspirations(self) -> bool:
+        """An explicit inspiration hook takes precedence over the built-in strategy."""
+        options = getattr(self.config, "pareto_selection", None)
+        return (
+            self._pareto_selector is not None
+            and options is not None
+            and options.inspiration_strategy == "pareto_diverse"
+            and not (self.population_strategy and self.population_strategy.select_inspirations)
+        )
+
     def _sample_inspirations(
         self, parent: Program, n: int = 5, island_id: Optional[int] = None
     ) -> List[Program]:
@@ -2080,6 +2165,14 @@ class ProgramDatabase:
                         f"{n} distinct non-parent program IDs from island {parent_island}"
                     )
             return [self.programs[pid] for pid in ids]
+
+        if self._pareto_selector is not None and self._uses_pareto_inspirations():
+            if n <= 0:
+                return []
+            chosen_ids = self._pareto_selector.select_inspirations(
+                self._candidate_metrics(parent_island), parent.id, n
+            )
+            return [self.programs[pid] for pid in chosen_ids]
 
         # Get all programs from the current island
         island_program_ids = list(self.islands[parent_island])
@@ -2222,11 +2315,7 @@ class ProgramDatabase:
                 return
 
         # A custom archive policy may deliberately retain a displaced elite.
-        if (
-            self.population_strategy
-            and self.population_strategy.archive
-            and program_id in self.archive
-        ):
+        if program_id in self.archive and self._independent_archive():
             return
 
         if program_id == self.best_program_id:
@@ -2298,6 +2387,11 @@ class ProgramDatabase:
                 [p for p in all_programs if p.id in elite_ids and p.id not in protected_ids],
                 key=self._program_rank_key,
             )
+            # Keep crowding-selected trade-offs when there is an alternative
+            # in the same tier. Stable sorting preserves scalar order within each group.
+            if self._uses_pareto_archive():
+                non_elite.sort(key=lambda p: p.id in self.archive)
+                elite.sort(key=lambda p: p.id in self.archive)
             programs_to_remove = non_elite[:num_to_remove]
             if len(programs_to_remove) < num_to_remove:
                 remaining = num_to_remove - len(programs_to_remove)
@@ -2990,6 +3084,16 @@ class ProgramDatabase:
                 f"{current_marker} Island {stat['island']}: {stat['population_size']} programs, "
                 f"best={stat['best_score']:.4f}, avg={stat['average_score']:.4f}, "
                 f"diversity={stat['diversity']:.2f}, gen={stat['generation']}{best_indicator}"
+            )
+
+        if self.programs and (summary := self.get_pareto_summary()) is not None:
+            volume = summary["hypervolume"]
+            suffix = f", hypervolume={volume:.6g}" if volume is not None else ""
+            logger.info(
+                "Pareto Frontier: front_size=%d, num_fronts=%d%s",
+                summary["front_size"],
+                summary["num_fronts"],
+                suffix,
             )
 
     # Artifact storage and retrieval methods

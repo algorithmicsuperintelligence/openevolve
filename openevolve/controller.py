@@ -4,10 +4,13 @@ Main controller for OpenEvolve
 
 import asyncio
 import copy
+import json
 import logging
+import math
 import os
 import shutil
 import signal
+import tempfile
 import threading
 import time
 import uuid
@@ -33,6 +36,17 @@ from openevolve.utils.logging_utils import (
 from openevolve.utils.metrics_utils import safe_numeric_average
 
 logger = logging.getLogger(__name__)
+
+
+def _frontier_metrics(value: Any) -> Any:
+    """Represent missing numeric values as JSON null without changing stored metrics."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _frontier_metrics(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_frontier_metrics(item) for item in value]
+    return value
 
 
 class EvolutionFailedError(RuntimeError):
@@ -683,6 +697,31 @@ class OpenEvolve:
         # Save the database
         self.database.save(checkpoint_path, iteration)
 
+        summary = self.get_pareto_summary()
+        if summary is not None:
+            frontier = []
+            for pid in summary["frontier_ids"]:
+                program = self.database.programs[pid].to_dict()
+                frontier.append(
+                    {
+                        "id": pid,
+                        "generation": program["generation"],
+                        "iteration": program["iteration_found"],
+                        "metrics": _frontier_metrics(program["metrics"]),
+                        "island": program["metadata"].get("island"),
+                    }
+                )
+            target = Path(checkpoint_path, "pareto_frontier.json")
+            fd, tmp_name = tempfile.mkstemp(
+                dir=checkpoint_path, prefix=".pareto_frontier_", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({**summary, "frontier": frontier}, f, indent=2, allow_nan=False)
+                os.replace(tmp_name, target)
+            finally:
+                Path(tmp_name).unlink(missing_ok=True)
+
         # Save adaptive bandit scheduler state when enabled
         if self.bandit_scheduler is not None:
             bandit_state_path = os.path.join(checkpoint_path, "bandit_state.json")
@@ -705,8 +744,6 @@ class OpenEvolve:
             # Save metrics
             best_program_info_path = os.path.join(checkpoint_path, "best_program_info.json")
             with open(best_program_info_path, "w") as f:
-                import json
-
                 json.dump(
                     {
                         "id": best_program.id,
@@ -764,6 +801,10 @@ class OpenEvolve:
         if self.bandit_scheduler is None:
             return None
         return self.bandit_scheduler.get_summary()
+
+    def get_pareto_summary(self, island_idx: int | None = None) -> dict[str, Any] | None:
+        """Return global or island Pareto statistics, or None when disabled."""
+        return self.database.get_pareto_summary(island_idx)
 
     async def _run_evolution_with_checkpoints(
         self, start_iteration: int, max_iterations: int, target_score: Optional[float]
@@ -831,8 +872,6 @@ class OpenEvolve:
         # Save complete program info including metrics
         info_path = os.path.join(best_dir, "best_program_info.json")
         with open(info_path, "w") as f:
-            import json
-
             json.dump(
                 {
                     "id": program.id,
