@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
@@ -43,6 +44,35 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     tmp = path.parent / f".{path.name}.tmp"
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def _server_retry_delay(error: Exception) -> Optional[float]:
+    """Seconds the server asked to wait before the next attempt, or None if it didn't say."""
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    try:
+        if headers.get("retry-after-ms"):
+            return float(headers["retry-after-ms"]) / 1000
+        value = headers.get("retry-after")
+        if value:
+            try:
+                return float(value)
+            except ValueError:
+                return parsedate_to_datetime(value).timestamp() - time.time()
+
+        # Gemini has no header. It sends a google.rpc.RetryInfo in the error, and its
+        # OpenAI-compatible endpoint puts the error in a list.
+        body = getattr(error, "body", None)
+        if isinstance(body, list):
+            body = body[0] if body else None
+        if isinstance(body, dict):
+            body = body.get("error", body)
+            for detail in body.get("details") or []:
+                if str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+                    return float(detail["retryDelay"].removesuffix("s"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass  # Not in a format we know
+    return None
 
 
 class OpenAILLM(LLMInterface):
@@ -211,6 +241,7 @@ class OpenAILLM(LLMInterface):
         timeout = kwargs.get("timeout", self.timeout)
 
         for attempt in range(retries + 1):
+            attempt_start = time.monotonic()
             try:
                 response = await asyncio.wait_for(self._call_api(params), timeout=timeout)
                 return response
@@ -223,10 +254,20 @@ class OpenAILLM(LLMInterface):
                     raise
             except Exception as e:
                 if attempt < retries:
+                    # A rate limit usually outlasts retry_delay. Wait as long as the server
+                    # asks, within the time this attempt may take in total: the watchdog in
+                    # process_parallel allows timeout + retry_delay for each attempt.
+                    delay = retry_delay
+                    requested = _server_retry_delay(e)
+                    if requested is not None and requested > retry_delay:
+                        left = (timeout or 0) + retry_delay - (time.monotonic() - attempt_start)
+                        if requested <= left:
+                            delay = requested
                     logger.warning(
-                        f"Error on attempt {attempt + 1}/{retries + 1}: {str(e)}. Retrying..."
+                        f"Error on attempt {attempt + 1}/{retries + 1}: {str(e)}. "
+                        f"Retrying in {delay:g}s..."
                     )
-                    await asyncio.sleep(retry_delay)
+                    await asyncio.sleep(delay)
                 else:
                     logger.error(f"All {retries + 1} attempts failed with error: {str(e)}")
                     raise

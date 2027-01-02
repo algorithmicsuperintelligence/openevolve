@@ -55,7 +55,8 @@ llm:
   # Request parameters
   timeout: 60                         # Timeout for API requests in seconds
   retries: 3                          # Number of retries for failed requests
-  retry_delay: 5                      # Delay between retries in seconds
+  retry_delay: 5                      # Delay between retries in seconds. Longer if the server asks
+                                      # for it (Retry-After), up to timeout + retry_delay
 
   # Optional adaptive multi-armed bandit scheduler for the evolution LLM ensemble.
   # Omit (or set strategy: "static") to keep fixed static weighted sampling.
