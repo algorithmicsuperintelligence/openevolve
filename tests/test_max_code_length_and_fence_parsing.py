@@ -29,6 +29,35 @@ class TestParseFullRewriteNestedFences(unittest.TestCase):
         self.assertIn("return doc", parsed)
         self.assertIn('"""```', parsed)
 
+    def test_preserves_indented_fences_inside_docstrings(self):
+        code = (
+            "def area(r):\n"
+            '    """Return the area of a circle.\n'
+            "\n"
+            "    ```{tag}\n"
+            "    area(2)\n"
+            "    ```\n"
+            '    """\n'
+            "    return 3.14 * r * r"
+        )
+        cases = [("", "```python"), ("", "```py"), ("", "```"), ("python", "```python")]
+        for tag, fence in cases:
+            for eol in ("\n", "\r\n"):
+                with self.subTest(tag=tag, fence=fence, eol=eol):
+                    expected = code.format(tag=tag).replace("\n", eol)
+                    response = eol.join(["New version:", fence, expected, "```", "Faster."])
+                    self.assertEqual(parse_full_rewrite(response, "python"), expected)
+
+    def test_slightly_indented_closing_fence_ends_the_block(self):
+        response = "```python\nx = 1\n  ```\nIt prints:\n```\n1\n```\n"
+        self.assertEqual(parse_full_rewrite(response, "python"), "x = 1")
+
+    def test_indented_block_ends_at_its_own_fence(self):
+        response = (
+            "1. Change it:\n\n    ```python\n    x = 1\n    ```\n\n2. Run it:\n\n```\nrun\n```\n"
+        )
+        self.assertEqual(parse_full_rewrite(response, "python"), "x = 1")
+
     def test_standard_fenced_blocks_and_fallback_still_work(self):
         response = "```python\nx = 42\n```\n"
         self.assertEqual(parse_full_rewrite(response, "python"), "x = 42")
